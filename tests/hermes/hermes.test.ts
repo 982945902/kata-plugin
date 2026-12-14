@@ -8,6 +8,7 @@ import { EVIDENCE, MESSAGE, poll, realKata, unique } from "../support/kata-fixtu
 import { internalFailure } from "../support/kata-errors";
 import { kataWrapper } from "../support/kata-wrapper";
 import { LIMITS } from "../../plugins/hermes/core/limits";
+import { testKataMeets } from "../support/kata-version";
 
 // The Hermes sidecar against a real Kata, fed the kwargs Hermes 1.0.2 passed its hooks (tests/hermes/fixtures), with fresh ids.
 const PROJECT = "hermestest";
@@ -412,7 +413,7 @@ test("a single goal binds one child; action list reserves nothing; a stop with n
 	expect(shown.comments).toEqual([]);
 });
 
-test("a child's `USER=x kata …` still runs as the lead's actor, and its Kata MCP call goes under its teammate", async () => {
+test("a child's `USER=x kata …` still runs as the lead's actor, and its Kata MCP writes go under its teammate", async () => {
 	const s = sidecar(), l = lead(s);
 	await l.prompt();
 	await l.todo(plan(["1", "Guarded step"]));
@@ -427,6 +428,11 @@ test("a child's `USER=x kata …` still runs as the lead's actor, and its Kata M
 		const mcp = await child.pre("mcp__kata__kata_comment", { ref, body: "progress", idempotency_key: `k-${unique()}` });
 		expect(mcp?.action).toBe("modify");
 		expect(mcp?.args?.teammate).toBeTruthy();
+		// Kata 0.27 and later take a teammate on every issue write; before it the call is left as written.
+		const claim = await child.pre("mcp__kata__kata_claim", { ref });
+		if (testKataMeets("0.27.0")) expect(claim?.args?.teammate).toBe(mcp?.args?.teammate);
+		else expect(claim).toBeNull();
+		expect(await child.pre("mcp__kata__kata_show", { ref })).toBeNull();
 	});
 });
 

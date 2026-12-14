@@ -10,6 +10,7 @@ import { PLUGIN_SETS } from "../../plugins/claude-code/core/wording";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { testKataMeets } from "../support/kata-version";
 
 // Subagents and Workflow agents on the Claude mod, against a real Kata: a hand-made `$` stands in for the engine.
 const fixture = claudeKata("claude-delegates");
@@ -1130,7 +1131,7 @@ test("the background exec kills a child past its timeout and reports it killed; 
 	await expect(backgroundOf(h.$)("/nonexistent/background-exec", [], { cwd: h.state.cwd, timeout: 5000 })).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-test("a subagent's Kata MCP create and comment carry its teammate, overwriting another; only teammate is added, and claim, close and the lead's calls are untouched", async () => {
+test("a subagent's Kata MCP create and comment carry its teammate, overwriting another; only teammate is added, and the lead's calls are untouched; its claim and close and other writes carry it on Kata 0.27 or later", async () => {
 	const h = await started();
 	const spawned = await h.spawn({ prompt: "Implement parser module", description: "Parser" }, "agent-mcp");
 	const { ref, teammate } = assignmentOf(tagged(spawned.prompt));
@@ -1170,10 +1171,12 @@ test("a subagent's Kata MCP create and comment carry its teammate, overwriting a
 
 	const again = await h.agentCall("agent-mcp", "mcp__kata__kata_comment", { ...comment, teammate });
 	expect(again.teammate).toBe(teammate);
-	for (const tool of ["mcp__kata__kata_claim", "mcp__kata__kata_close"]) {
-		const out = await h.agentCall("agent-mcp", tool, { ref, ...create });
-		expect(out.teammate, tool).toBeUndefined();
+	// From Kata 0.27 every issue write is the delegate's; before it the call is left as written.
+	for (const [tool, input] of [["mcp__kata__kata_claim", { ref }], ["mcp__kata__kata_close", { ref, reason: "done", message: "m", evidence: [] }], ["mcp__kata__kata_set_label", { ref, label: "bug", present: true }], ["mcp__kata__kata_reopen", { ref, teammate: "somebody-else" }]] as const) {
+		const out = await h.agentCall("agent-mcp", tool, input);
+		expect(out.teammate, tool).toBe(testKataMeets("0.27.0") ? teammate : "teammate" in input ? input.teammate : undefined);
 	}
+	expect((await h.agentCall("agent-mcp", "mcp__kata__kata_show", { ref })).teammate).toBeUndefined();
 	expect((await h.agentCall("agent-mcp", "mcp__other__x_kata_create", { name: "widget" })).teammate).toBeUndefined();
 	expect((await h.fire("tool.call", { tool: "mcp__kata__kata_create", tool_use_id: "t", ...create })).teammate).toBeUndefined();
 });
@@ -1216,8 +1219,7 @@ test("under auto mode a subagent's Kata MCP create is refused with the exact cal
 	const { teammate } = assignmentOf(tagged(spawned.prompt));
 	const create = { title: "Auto found", idempotency_key: `mcp-auto-${Date.now()}` };
 	const refused = await h.agentCall("agent-mcp-auto", "mcp__kata__kata_create", create, () => { throw new Error("the engine ran a changed call"); });
-	expect(refused.deny).toContain("create, comment and notify");
-	expect(refused.deny).not.toContain("close");
+	expect(refused.deny).toContain("create, comment, notify and, on Kata 0.27.0 and later, claim, close");
 	const exact = JSON.parse(refused.deny.split("exactly like this: ")[1]);
 	expect(exact).toEqual({ ...create, teammate });
 	const repeat = await h.agentCall("agent-mcp-auto", "mcp__kata__kata_create", exact);

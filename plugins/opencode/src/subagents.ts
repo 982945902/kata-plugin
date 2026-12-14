@@ -1,7 +1,7 @@
 import { spawnText } from "../core/delegates";
 import { type DelegateOutcome } from "../core/delegate-record";
-import { PROMPT_TAGS } from "../core/wording";
 import { lastText, textOf } from "../core/model";
+import { PROMPT_TAGS } from "../core/wording";
 import type { Lead } from "./lead";
 import { CallRefused, EXECUTION_ENDED, EXECUTION_TYPES, SESSION_ENDED, type Seam } from "./seam";
 
@@ -107,7 +107,7 @@ export function install(seam: Seam): void {
 		contextSeen.add(event.sessionID);
 		const role = await seam.roleOf(event.sessionID);
 		if (role.kind !== "delegate") return;
-		// Kata's own OpenCode hook gives every session its contract and the lead's inbox; a delegate has its assignment and no inbox of its own here.
+		// Kata's hook from 0.27 keeps the contract and the lead's inbox off a delegate. A hook installed by a Kata before 0.27 (reported `ok` all the same) still adds both to every session, so they are removed here; that works only when Kata's part ran first.
 		for (let i = event.system.length - 1; i >= 0; i--) {
 			const part = event.system[i], text = typeof part === "string" ? part : part?.text;
 			if (typeof text === "string" && (text.startsWith(`<${PROMPT_TAGS.contract}>`) || text.startsWith(`<${PROMPT_TAGS.inbox}>`))) event.system.splice(i, 1);

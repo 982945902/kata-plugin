@@ -71,7 +71,7 @@ A `KATA_HERMES_*` variable in the environment Hermes starts with overrides the p
 |  | shared | none | `KATA_INBOX_USER` | — | The session's inbox address, `<actor>/<name>`; derived when unset. A bare `<actor>` is a personal inbox: the session reads none and says so once. |
 |  | shared | `15` | `KATA_INBOX_POLL_SECONDS` | — | Seconds between inbox checks on tool results; `0` checks on every result. |
 |  | shared | none | `KATA_CLOSE_TRANSCRIPT_ENABLED` | — | Never set by the plugin. A value in the environment that launches Hermes overrides Kata's `[close.transcript]` config (`false` stops closes recording the session); unset or empty, Kata's config decides. |
-|  | shared | none | `KATA_HTTP_TIMEOUT` | — | Kata's own per-request wait for a slow daemon (`30s`, `2m`). |
+|  | shared | none | `KATA_HTTP_TIMEOUT` | — | Kata's own per-request wait for a slow daemon (`30s`, `2m`); Kata 0.27 waits at least 11 s for a remote request and 15 s for a claim. |
 | `executable` | host | `kata` | `KATA_HERMES_EXECUTABLE` | variable | The Kata executable the sidecar runs. The `terminal` tool's commands are not rewritten to use it. |
 | `debugFile` | host | none | `KATA_HERMES_DEBUG` | variable | File the sidecar appends the errors it survives to. |
 | `tracking` | host | on | `KATA_HERMES_TRACKING` | variable | Off leaves every session of the profile untracked: no sidecar starts, and `/kata` says tracking is off. |
@@ -118,7 +118,7 @@ A kanban worker without `KATA_REF` plans nothing: its `todo_list` and `delegate_
 
 - A lead's `kata close` in `terminal` records the Hermes session for its transcript. The exit code comes from the `exit_code` of the `terminal` result.
 - The ref guard refuses a `terminal` command, `write_file` or `patch` (a V4A body or one `old_string`/`new_string` replacement) that would put a Kata ref the session knows into the repository or a Git message.
-- Kata's MCP tools are any tool whose name ends in `kata_<verb>`. The lead's `kata_claim` and `kata_close` count like their shell forms; a child's calls get its `teammate`.
+- Kata's MCP tools are any tool whose name ends in `kata_<verb>`. The lead's `kata_claim` and `kata_close` count like their shell forms; a child's create, comment and notify calls get its `teammate`, and on Kata 0.27.0 and later so do its claim, close and other issue writes.
 
 ## Attention
 

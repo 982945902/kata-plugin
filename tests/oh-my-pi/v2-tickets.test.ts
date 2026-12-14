@@ -4,12 +4,13 @@ import { eventually, holdKata, shortened } from "../support/kata-fixture";
 import { LIMITS } from "../../plugins/oh-my-pi/core/limits";
 import { v2Fixture } from "./v2-fixture";
 import { execKata } from "../../core/node-host";
-import { revisionConflict } from "../support/kata-errors";
+import { federationOffline, revisionConflict } from "../support/kata-errors";
 import { OMP_KEYS } from "../support/host-keys";
 import { metaWrite, touches } from "./omp-host";
 import { records } from "../../plugins/oh-my-pi/src/worker-bus";
 import { sessionKey } from "../../plugins/oh-my-pi/src/session-file";
 import { describe as describeRecord } from "../../plugins/oh-my-pi/core/delegate-record";
+import { testKataMeets } from "../support/kata-version";
 
 // Behaviour that only the other hosts' todo tool still has (done with evidence, block, replace, held ticket closes) is in tests/pi/pi-tickets.test.ts.
 const { binary, env, scratch, cwd, kata, show, labelsOf, childRef, issue, host, down, message, total, commentsOf, sessionParents, closesOf, reopenings, ran } = v2Fixture();
@@ -1238,6 +1239,51 @@ test("an item added later that names a ticket this session's delegate closed joi
   expect(named.map((task: any) => task.status)).toEqual(["completed"]);
 });
 
+test("a start on a ticket closed as a duplicate or superseded names the replacement; a wontfix close keeps the reopen advice", async () => {
+  const target = `v2test#${await issue("Replacement")}`;
+  const refused = async (close: string[], reason: string) => {
+    const app = await begin();
+    const a = await issue(`Ticket ${reason}`);
+    await app.call({ op: "init", items: [`v2test#${a}: first step`, `v2test#${a}: second step`] });
+    await kata(["close", `v2test#${a}`, ...close, "--json"]);
+    await app.call({ op: "start", task: `v2test#${a}: second step` });
+    const line = app.notices.map(args => String(args[0])).find(text => /already closed/i.test(text));
+    expect(line, reason).toBeDefined();
+    return { line: line!, ref: `v2test#${a}` };
+  };
+  const dup = await refused(["--duplicate-of", target, "--message", "Same work as the replacement ticket."], "duplicate");
+  const successor = testKataMeets("0.27.0");
+  if (successor) {
+    expect(dup.line).toContain(`already closed as duplicate of ${target}`);
+    expect(dup.line).toContain(`Name ${target} as the ticket instead`);
+    expect(dup.line).not.toContain("Reopen it yourself");
+  } else {
+    expect(dup.line).toContain("Reopen it yourself if the work continues");
+    expect(dup.line).not.toContain("Name ");
+  }
+  const sup = await refused(["--superseded-by", target, "--message", "The replacement ticket covers it now."], "superseded");
+  if (successor) expect(sup.line).toContain(`already closed as superseded by ${target}`);
+  else expect(sup.line).toContain("Reopen it yourself if the work continues");
+  const wont = await refused(["--wontfix", "--message", "Decided against it, since the change would break the public interface for no gain here."], "wontfix");
+  expect(wont.line).toContain("Reopen it yourself if the work continues");
+  expect(wont.line).not.toContain("Name ");
+});
+
+test("a start on a ticket closed as a duplicate of a ticket that is closed too keeps the reopen advice", async () => {
+  if (!testKataMeets("0.27.0")) return;
+  const target = `v2test#${await issue("Replacement")}`;
+  const app = await begin();
+  const a = await issue("Ticket duplicate closed");
+  await app.call({ op: "init", items: [`v2test#${a}: first step`, `v2test#${a}: second step`] });
+  await kata(["close", `v2test#${a}`, "--duplicate-of", target, "--message", "Same work as the replacement ticket.", "--json"]);
+  await kata(["close", target, "--wontfix", "--message", "Decided against it, since the change would break the public interface for no gain here.", "--json"]);
+  await app.call({ op: "start", task: `v2test#${a}: second step` });
+  const line = app.notices.map(args => String(args[0])).find(text => /already closed/i.test(text))!;
+  expect(line).toContain(`already closed as duplicate of ${target}, which is closed too`);
+  expect(line).toContain("Reopen it yourself if the work continues");
+  expect(line).not.toContain("Name ");
+});
+
 test("an item naming a ticket someone else closed after this session's delegate failed its assignment is refused as closed", async () => {
   const app = host({ before: (args: string[]) => touches(args, OMP_KEYS.subagent) ? { code: 1, stdout: "", stderr: "delegation service permission denied" } : undefined });
   await app.event("session_start");
@@ -1376,4 +1422,40 @@ test("a ticket's last item saved as completed while Kata stops answering after i
   expect(warnings[0]).toContain("todo.status");
   expect(warnings[0]).not.toContain("did not take the latest change");
   unreachable = false;
+});
+
+test("a ticket's last item saved as completed while Kata's hub cannot be reached after its done comment landed names the hub", async () => {
+  let unreachable = false;
+  const app = host({ before: (args: string[]) => unreachable && args.includes("todo.status") ? federationOffline() : undefined });
+  await app.event("session_start");
+  const a = await issue("Ticket A");
+  await app.call({ op: "init", items: [`v2test#${a}: write the script`] });
+  const phases = app.list();
+  phases[0].tasks[0].status = "completed";
+  unreachable = true;
+  await app.edit(phases);
+  const warnings = app.mirrorFailures().map(args => String(args[0]));
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("Kata's hub is unreachable");
+  expect(warnings[0]).toContain("todo.status");
+  unreachable = false;
+});
+
+test("a ticket item started while Kata's hub cannot be reached says the hub is unreachable and the change stays in the list", async () => {
+  let offline = false;
+  const app = host({ before: (args: string[]) => offline && args[0] === "claim" ? federationOffline() : undefined });
+  await app.event("session_start");
+  const [a, b] = [await issue("Ticket A"), await issue("Ticket B")];
+  await app.call({ op: "init", list: namingPlan(a, b) });
+  const phases = app.list();
+  phases[1].tasks[0].status = "in_progress";
+  offline = true;
+  await app.edit(phases);
+  const warnings = app.mirrorFailures().map(args => String(args[0]));
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("Kata's hub is unreachable");
+  expect(warnings[0]).toContain("the next change tries again");
+  expect(warnings[0]).not.toContain("Kata is unreachable");
+  expect((await show(b)).issue.owner).toBeUndefined();
+  offline = false;
 });

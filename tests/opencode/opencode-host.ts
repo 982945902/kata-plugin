@@ -27,7 +27,7 @@ interface OpenCodeHostOptions {
 	directory?: string;
 	/** `ctx.app.version`. */
 	version?: string | null;
-	/** Registers, before the plugin's `setup`, a `context` hook that adds Kata's own agent-hook block (contract and lead inbox) to every session's system. */
+	/** Registers, before the plugin's `setup`, a `context` hook that adds the agent-hook block of a Kata before 0.27 (contract and lead inbox) to every session's system. */
 	nativeContext?: true;
 	/** The event stream ignores its abort signal, as a host iterator may: it ends only when the host shuts down. */
 	ignoreAbort?: true;

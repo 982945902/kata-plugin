@@ -4,6 +4,33 @@ All notable changes to `@dangerboi/kata-opencode` are listed here. The format fo
 
 ## [Unreleased]
 
+### Changed
+
+#### Install and update
+
+- **Breaking:** the plugin needs Kata 0.27.0 or later. An older Kata is refused as other hosts refuse one below their minimum: `/kata status` shows `kata 0.26.0 (below 0.27.0)` with `Upgrade Kata and retry.`, the TUI names it at launch, and plan tools fail until Kata is upgraded. After upgrading, rerun `kata agent-hook install opencode` with your original flags and restart OpenCode.
+
+#### Delegates
+
+- Kata's OpenCode hook from 0.27.0 keeps the contract and the lead's inbox off a delegate's system prompt. A hook installed by an older Kata still adds them to every session and Kata 0.27 reports it `ok`, so the plugin still removes them from a delegate (which holds only when Kata's hook runs first); rerunning `kata agent-hook install opencode` replaces it with the 0.27 hook.
+- A reply or verdict notice names its author as `actor/teammate` and, when Kata 0.27 reports that the reply was written as a different teammate, adds ` (as <teammate>)`, so the lead can tell which delegate or verifier replied. Without that report, the text is unchanged.
+- A subagent's Kata MCP claim, close and other issue writes, and the lead's own with the teammate setting, now carry the teammate on Kata 0.27.0 and later; on an older Kata they run as written; a server that refuses the field on them (a `kata mcp` older than the CLI) is left alone for those writes for the session, and keeps it on create, comment and notify.
+
+#### Plans
+
+- A todo item or `todo start` that names a ticket closed as a duplicate or as superseded now says which ticket replaced it ("already closed as duplicate of `<ref>`", "superseded by `<ref>`") and to name that one instead, where it advised reopening the ticket. It needs Kata 0.27 or later; any other close, and an older Kata, keep the earlier text.
+
+### Fixed
+
+#### Delegates
+
+- A subagent rollback's claim re-time waits the larger of 18 s and `KATA_HTTP_TIMEOUT` + 3 s (Kata's own 15 s claim budget, or that value, plus 3 s for its ref resolve and the process), up from 5 s. The wait is bounded so a slow hub does not hold the lead's settle queue longer; Kata may still be answering when it ends, and a re-time cut off before Kata answers is retried by the next settle, which re-reads first.
+
+#### Plans
+
+- A hub that cannot be reached (`federation_offline`, exit 7 since Kata 0.27) no longer turns the plan session-local while the local daemon answers. The todo tool does not retry: the call that hit it says Kata's hub is unreachable and may not have gone through, so call it again once the hub answers. Kata 0.24-0.26 return it with exit 1, which stays a plain failure.
+- Kata 0.27's `kata close … --confirmed <claim>`, `--refuted <claim>` and `--file <source>:<path>`, and `kata notify … --follow-up <date>`, are read with their values, so the value is no longer taken for the issue the command names.
+
 ## [2.9.0] - 2026-12-12
 
 ### Added

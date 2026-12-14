@@ -1,10 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { assignmentOf, EVIDENCE as evidence, eventually, finishes, MESSAGE as message, until } from "../support/kata-fixture";
 import { subagentMessage, userMessage, type FakeSession, type OpenCodeInstance } from "./opencode-host";
 import { kataMcp } from "../support/mcp-fixture";
-import { openCodeKata, statusOf, todos, write } from "./opencode-fixture";
+import { openCodeKata, statusOf, todos, write, test } from "./opencode-fixture";
 import opencode from "../../plugins/opencode/src/kata";
 
 // What a real `kata mcp serve` answers a create or a comment with, as an MCP tool of OpenCode returns it (`output` the structured content): one call each time.
@@ -416,7 +416,7 @@ async function running(host: OpenCodeInstance, leadID: string, prompt: string) {
 	return { child, system, ref: assignmentOf(system).ref };
 }
 
-test("a delegate's context drops Kata's own contract and lead inbox, keeps its assignment; the lead keeps both", async () => {
+test("a delegate's context drops the contract and lead inbox a hook from a Kata before 0.27 added, keeps its assignment; the lead keeps both", async () => {
 	const { host, id } = await startLead({ nativeContext: true });
 	await write(host, id, todos(["Implement parser module", "pending"]));
 	const { child } = await spawn(host, id, { prompt: "Implement parser module", description: "Parser", background: true });
@@ -926,7 +926,7 @@ test("a look-alike answer a subagent saw stops the lead's teammate setting on it
 	expect(await mcpCall(host, id, "second_kata_comment", comment)).toEqual({ ...comment, teammate: "lead-mate" });
 });
 
-test("the lead's Kata MCP create and comment carry the teammate setting when the call names none; other tools and a named teammate run as written", async () => {
+test("the lead's Kata MCP create and comment, and on Kata 0.27 or later its claim and other issue writes, carry the teammate setting when the call names none; other tools and a named teammate run as written", async () => {
 	const { host, id } = await startLead({ teammate: "lead-mate" });
 	const ran = (tool: string, input: object, answer?: () => unknown) => mcpCall(host, id, tool, input, answer);
 	const create = { title: "Found a bug", idempotency_key: "k1" };
@@ -937,7 +937,10 @@ test("the lead's Kata MCP create and comment carry the teammate setting when the
 	const notify = { ref: "ab12", to: "boss", message: "m" };
 	expect(await ran("tracker_kata_notify", notify)).toEqual({ ...notify, teammate: "lead-mate" });
 	expect(await ran("kata_kata_notify", { ref: "ab12", to: "boss", clear: true })).toEqual({ ref: "ab12", to: "boss", clear: true });
-	expect(await ran("kata_kata_claim", { ref: "ab12", idempotency_key: "k3" })).toEqual({ ref: "ab12", idempotency_key: "k3" });
+	expect(await ran("kata_kata_claim", { ref: "ab12", idempotency_key: "k3" })).toEqual({ ref: "ab12", idempotency_key: "k3", teammate: "lead-mate" });
+	expect(await ran("kata_kata_set_label", { ref: "ab12", label: "bug", present: true })).toEqual({ ref: "ab12", label: "bug", present: true, teammate: "lead-mate" });
+	expect(await ran("kata_kata_claim", { ref: "ab12", teammate: "other" })).toEqual({ ref: "ab12", teammate: "other" });
+	expect(await ran("kata_kata_show", { ref: "ab12" })).toEqual({ ref: "ab12" });
 	expect(await ran("x_kata_create", { name: "widget" })).toEqual({ name: "widget" });
 });
 
