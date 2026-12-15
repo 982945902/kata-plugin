@@ -14,6 +14,44 @@ export const onWorker = !isMainThread;
 
 const recordsBySession = new Map<string, StoredDelegate>();
 const leads = new Map<string, DelegateEvents>();
+/**
+ * Whether an async-job snapshot is of a record's current run. omp's lifecycle frames carry no job id, so timestamps (ms, main thread) are the evidence:
+ * the job was registered at or after the record's last lifecycle exit (omp registers a first run's job and a restored revival's before the run starts, a wake revival's after;
+ * a job registered before the exit is of the run that exited), and, when it has an `endTime`, it ended at or after the record's latest lifecycle start (one that ended before it is of an earlier run).
+ * It does not say the job has ended: a record of another lead session also needs `hasEnded` (a numeric `endTime`, not `cancelled`), as omp cancels the old session's jobs at `/new`
+ * and a cancelled wake job settles, with an end time, at the cancel while the turn goes on.
+ */
+export function endsCurrentRun(job: { startTime?: unknown; endTime?: unknown }, startedAt?: number, exitedAt?: number): boolean {
+	if (exitedAt !== undefined && typeof job.startTime === "number" && job.startTime < exitedAt) return false;
+	if (startedAt !== undefined && typeof job.endTime === "number" && job.endTime < startedAt) return false;
+	return true;
+}
+/** A job that ends another lead session's record: it has a numeric end time and was not cancelled. */
+export const hasEnded = (job: { endTime?: unknown; status?: unknown }): boolean => typeof job.endTime === "number" && job.status !== "cancelled";
+// Per delegate id, the session keys of the records between a lifecycle `started` and the lifecycle exit, each with the time of its latest start.
+const inLifecycleKeys = new Map<string, Map<string, number>>();
+export function started(id: string, key: string) { const keys = inLifecycleKeys.get(id) ?? new Map<string, number>(); keys.set(key, Date.now()); inLifecycleKeys.set(id, keys); }
+// Per delegate id, the time each record last had a lifecycle exit. omp registers a run's async job before the run's lifecycle exit, so a job that started before this time is of an earlier run.
+const exitedKeys = new Map<string, Map<string, number>>();
+export function exited(id: string, key: string) {
+	// Only a key with a record is stamped: `dropRecord` cleans the stamps of real records, so another key's would stay.
+	if (recordsBySession.has(key)) {
+		const stamps = exitedKeys.get(id) ?? new Map<string, number>();
+		stamps.set(key, Date.now());
+		exitedKeys.set(id, stamps);
+	}
+	const keys = inLifecycleKeys.get(id);
+	if (!keys) return;
+	keys.delete(key);
+	if (!keys.size) inLifecycleKeys.delete(id);
+}
+const dropRecord = (key: string, record: StoredDelegate) => {
+	recordsBySession.delete(key);
+	exited(record.id, key);
+	const stamps = exitedKeys.get(record.id);
+	stamps?.delete(key);
+	if (!stamps?.size) exitedKeys.delete(record.id);
+};
 // The refs and learned projects each lead session works, read by the ref guard of a delegate on a worker thread (see askRefs).
 const leadRefs = new Map<string, () => Known | undefined>();
 
@@ -27,12 +65,29 @@ type Wire =
 const channel = new BroadcastChannel("kata-plugin:omp-delegates:1");
 channel.unref();
 
+/** The hook of the main thread's plugin instance: it hears every record put there, to keep the ones of a lead session that was left (see left-state.ts). */
+let onPut: ((record: StoredDelegate) => void) | undefined;
+export const observePuts = (hook: ((record: StoredDelegate) => void) | undefined) => { onPut = hook; };
+
 export const records = {
 	of: (leadSession: string | undefined) => new Map([...recordsBySession.values()].filter(record => describe(record).leadSessionId === leadSession).map(record => [record.id, record])),
 	at: (key: string) => recordsBySession.get(key),
+	/** The records with this id between a lifecycle `started` and its lifecycle exit, across all lead sessions. Updated synchronously by `started` and `exited`, so a revival counts before the lead's queue has run its wake; a record's own `exited` flag lags that and is not read. The record held under `key` (an event's session file) is the one when it has the id. */
+	inLifecycle(id: string, key?: string): StoredDelegate[] {
+		const named = key ? recordsBySession.get(key) : undefined;
+		if (named && describe(named).id === id) return [named];
+		return [...(inLifecycleKeys.get(id)?.keys() ?? [])].flatMap(held => { const record = recordsBySession.get(held); return record ? [record] : []; });
+	},
+	/** When the record under `key` last had a lifecycle start, while it is between a start and its exit. */
+	startedAt: (id: string, key: string) => inLifecycleKeys.get(id)?.get(key),
+	/** When the record under `key` last had a lifecycle exit, if it has had one. */
+	exitedAt: (id: string, key: string) => exitedKeys.get(id)?.get(key),
+	/** Every record of every lead session between a lifecycle `started` and its exit. */
+	allInLifecycle: () => [...inLifecycleKeys.values()].flatMap(keys => [...keys.keys()].flatMap(held => { const record = recordsBySession.get(held); return record ? [record] : []; })),
 	put(record: StoredDelegate) {
 		const { sessionId } = describe(record);
 		recordsBySession.set(sessionId, record);
+		if (isMainThread) onPut?.(record);
 		for (const arrived of arrivals.get(sessionId) ?? []) arrived();
 		arrivals.delete(sessionId);
 		// The lead's copy of the record is the one it reads: a worker sends the tickets its delegate marked done there.
@@ -40,6 +95,12 @@ export const records = {
 		if (!isMainThread && left.length) channel.postMessage({ kind: "doneTickets", key: sessionId, id: record.id, doneTickets: left } satisfies Wire);
 	},
 };
+
+/** Forgets every record and lead: a process that starts with none. */
+export function resetBus() { recordsBySession.clear(); inLifecycleKeys.clear(); exitedKeys.clear(); leads.clear(); leadRefs.clear(); shutDown.clear(); for (const reset of resets) reset(); }
+const resets = new Set<() => void>();
+/** Registers state kept beside the bus that a fresh process starts without. */
+export const onReset = (reset: () => void) => { resets.add(reset); };
 
 export function registerLead(id: string, delegates: DelegateEvents, refs: () => Known | undefined) {
 	leads.set(id, delegates);
@@ -58,7 +119,7 @@ export function releaseLead(id: string) {
 	for (const [key, record] of recordsBySession) {
 		const { leadSessionId, settled } = describe(record);
 		if (leadSessionId !== id) continue;
-		if (settled) recordsBySession.delete(key); else kept = true;
+		if (settled) dropRecord(key, record); else kept = true;
 	}
 	if (!kept) { leads.delete(id); leadRefs.delete(id); shutDown.delete(id); } else shutDown.add(id);
 }
@@ -69,7 +130,7 @@ export function releaseOthers(current: string) {
 	for (const [key, record] of recordsBySession) {
 		const { leadSessionId, settled } = describe(record);
 		if (leadSessionId === current) continue;
-		if (settled) { recordsBySession.delete(key); purged.add(leadSessionId); } else held.add(leadSessionId);
+		if (settled) { dropRecord(key, record); purged.add(leadSessionId); } else held.add(leadSessionId);
 	}
 	for (const id of purged) if (!held.has(id) && shutDown.has(id)) { leads.delete(id); leadRefs.delete(id); shutDown.delete(id); }
 }
