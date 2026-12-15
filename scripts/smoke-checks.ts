@@ -8,7 +8,9 @@ export type Issue = {
 	ref: string; title: string; status: string; owner?: string;
 	/** Kata stores JSON values: most are strings, `omp.auto_parent` is a boolean. */
 	metadata: Record<string, unknown>;
-	events: { type: string; payload: any; /** Kata's `created_at`. */ at?: string }[];
+	/** The Kata that wrote these events stamps `attributed_teammate` on a teammate's events (0.27+), and omits the key when there is none. */
+	attributed?: boolean;
+	events: { type: string; payload: any; /** Kata's `created_at`. */ at?: string; actor?: string; attributed_teammate?: string | null }[];
 };
 export type Check = { name: string; ok: boolean; detail?: string };
 
@@ -21,7 +23,8 @@ export const commentsOn = (i?: Issue) => eventsOf(i, "issue.commented").map(e =>
 export const labelled = (i?: Issue) => !!i?.events.some(e => /label/.test(e.type) && JSON.stringify(e.payload).includes("needs-review"));
 export const closeEvent = (i?: Issue) => eventsOf(i, "issue.closed")[0]?.payload;
 export const closeEvidence = (i?: Issue): { type?: string; command?: string }[] => closeEvent(i)?.evidence ?? [];
-export const closingTeammate = (i?: Issue) => {
+/** The teammate an issue was bound to: set on creation (metadata.teammate) or by an edit (diff.teammate), the last one before the close, or the latest. */
+export const boundTeammate = (i?: Issue) => {
 	let teammate = "";
 	for (const e of i?.events ?? []) {
 		if (e.type === "issue.closed") return teammate;
@@ -29,6 +32,14 @@ export const closingTeammate = (i?: Issue) => {
 		else if (e.payload?.diff?.teammate) teammate = e.payload.diff.teammate.to ?? "";
 	}
 	return teammate;
+};
+/**
+ * The teammate a closed issue was closed under. Kata 0.27+ stamps a teammate's events with `attributed_teammate` and omits the key
+ * without one (`Issue.attributed`): the close event's own. Older Kata, and an open issue: the bound teammate.
+ */
+export const closingTeammate = (i?: Issue) => {
+	const closed = i?.events.find(e => e.type === "issue.closed");
+	return i?.attributed && closed ? closed.attributed_teammate ?? "" : boundTeammate(i);
 };
 export const closeTranscript = (i?: Issue): { agent?: string; session_id?: string } | undefined => closeEvent(i)?.transcript;
 
@@ -45,4 +56,17 @@ export function parseRefusal(text: string): { content: string; status: string; [
 	let message = text;
 	try { message = JSON.parse(text).error.message; } catch {}
 	return JSON.parse(message.slice(message.lastIndexOf('{"todos"'))).todos;
+}
+
+/** True when a shell result reports exit status `code`: dsh varies between `EXIT_STATUS=2`, `EXIT:2`, `exit status 2` and `exit code: 2`. */
+export const exitedWith = (result: string | undefined, code: number) => new RegExp(`\\bexit(_status| status| code)?[:= ]+${code}(?!\\d)`, "i").test(result ?? "");
+
+/** Evidence for a teammate check: each event up to the close as `type:actor/attributed_teammate/diff.teammate/metadata.teammate`. */
+export function teammateTrail(i?: Issue): string {
+	const out: string[] = [];
+	for (const e of i?.events ?? []) {
+		out.push(`${e.type.replace("issue.", "")}:${[e.actor, e.attributed_teammate, e.payload?.diff?.teammate?.to, e.payload?.metadata?.teammate].map(v => v ?? "").join("/")}`);
+		if (e.type === "issue.closed") break;
+	}
+	return out.join(" ");
 }

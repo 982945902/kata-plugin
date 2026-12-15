@@ -18,7 +18,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { closeCount, closeEvent, closeEvidence, closingTeammate, waitFor, type Issue } from "./smoke-checks";
+import { closeCount, closeEvent, closeEvidence, closingTeammate, exitedWith, teammateTrail, waitFor, type Issue } from "./smoke-checks";
 import { cleanEnv, FOREIGN_AGENT_ENV, flag, kataProject, lastLines, out, pickScenarios, report, reportChecks, ROOT, runSmoke, runToEnd, sandbox, scratchRoot, startChild, type Child } from "./smoke-lib";
 
 const KEY = process.env.DEEPSEEK_API_KEY;
@@ -99,7 +99,7 @@ await runSmoke(async () => {
 						{ name: "plan: marking an open item completed is refused", ok: second?.status === "error" && /Refused/.test(second.result ?? ""), detail: second?.result?.slice(0, 200) },
 						{ name: "plan: the refusal names the item's own close command", ok: !!hello && !!second?.result?.includes(`kata close ${PROJECT}#${hello.ref}`), detail: second?.result?.slice(0, 200) },
 						{ name: "plan: both items are still open after the refusal", ok: openCount(hello) && openCount(bye) },
-						{ name: "plan: the failing shell command exited 2", ok: /exit (status|code)[: ]*2/i.test(shellResult ?? ""), detail: shellResult },
+						{ name: "plan: the failing shell command exited 2", ok: exitedWith(shellResult, 2), detail: shellResult },
 						{ name: "plan: the failing command left no issue behind", ok: issues.length === before + 3, detail: `${issues.length} issues, was ${before}, plus a plan parent and two items` },
 					];
 				});
@@ -109,7 +109,7 @@ await runSmoke(async () => {
 			name: "subs",
 			async run() {
 				const before = (await store.issues()).length;
-				const prompt = (word: string) => `Task: Write ${word}.txt. Create ${word}.txt containing ${word}, then close your Kata issue with kata close <your issue ref> --done --message \\"Created ${word}.txt with the word ${word} and checked it with cat\\" --test \\"cat ${word}.txt\\"`;
+				const prompt = (word: string) => `Task: "Write ${word}.txt". Create ${word}.txt containing ${word}, then close your Kata issue with kata close <your issue ref> --done --message \\"Created ${word}.txt with the word ${word} and checked it with cat\\" --test \\"cat ${word}.txt\\"`;
 				const events = await finish("subs", dsh(`Do exactly these steps. 1) Run the shell command false exactly as written, with nothing added, and report the result. 2) Call todo_write with three pending items: 'Write one.txt', 'Write two.txt', 'Write three.txt'. 3) Using the subagent tool, start ONE subagent with the prompt: '${prompt("one")}'. Wait for it to finish. 4) Then start TWO subagents in the same turn, in parallel, with the same kind of prompt for 'Write two.txt' (word two) and 'Write three.txt' (word three). Wait for both. 5) Report what each subagent returned, call todo_write marking the three items completed, and stop.`));
 				const titles = ["Write one.txt", "Write two.txt", "Write three.txt"];
 				await waitFor(async () => { const issues = await store.issues(); return titles.every(title => byTitle(issues, title)?.status === "closed"); }, 30_000, POLL);
@@ -124,9 +124,9 @@ await runSmoke(async () => {
 					const teammates = items.map(item => closingTeammate(item));
 					return [
 						{ name: "subs: the three items are issues under one plan parent", ok: !!plan && items.every(Boolean), detail: issues.map(i => i.title).join(", ") },
-						{ name: "subs: the failing `false` exited 1 and left no issue", ok: /exit (status|code)[: ]*1/i.test(shellResult ?? "") && issues.length === before + 4, detail: `${shellResult} / ${issues.length} issues, was ${before}, plus a plan parent and three items` },
+						{ name: "subs: the failing `false` exited 1 and left no issue", ok: exitedWith(shellResult, 1) && issues.length === before + 4, detail: `${shellResult} / ${issues.length} issues, was ${before}, plus a plan parent and three items` },
 						{ name: "subs: each item closed done, once, with evidence", ok: items.every(item => item?.status === "closed" && closeCount(item) === 1 && (closeEvent(item)?.reason ?? "done") === "done" && closeEvidence(item).length > 0) },
-						{ name: "subs: each close is under its own subagent's teammate", ok: teammates.every(Boolean) && new Set(teammates).size === 3, detail: teammates.join(", ") },
+						{ name: "subs: each close is under its own subagent's teammate", ok: teammates.every(Boolean) && new Set(teammates).size === 3, detail: items.map(teammateTrail).join(" | ") },
 						{ name: "subs: the second and third subagent ran in parallel", ok: parallelCalls(events, "subagent") >= 2, detail: `${calls(events, "subagent").length} subagent calls` },
 						{ name: "subs: the final todo_write reports all three done with each finding", ok: !!last && /3\/3 done/.test(last) && (last.match(/its finding is/g) ?? []).length === 3, detail: last },
 					];
