@@ -2,17 +2,31 @@
 
 ## [Unreleased]
 
+### Added
+
+#### Development
+
+- `bun run smoke:antigravity` runs the working tree's plugin in a real headless `agy -p` against a throwaway Kata store and checks the plan, delegate and refusal records its nine scenarios leave. It needs `agy` signed in, uses your own login, counts against the account and does not run in CI.
+
+### Changed
+
+#### Requirements
+
+- Tested with agy 1.5.31 (was 1.5.29). The minimum stays 1.5.23.
+
 ### Fixed
+
+#### Plans
+
+- A session that starts while Kata is unreachable no longer saves an empty plan over its saved one: the lead keeps its saved plan parent and tasks while the plugin retries reading that parent from Kata, and a subagent's report waits for that read instead of making a second plan parent.
 
 #### Delegates
 
 - A child started while the lead is unbound now binds the lead first, so it can get the lead's stored plan parent instead of none.
-- The detached drain now takes the conversation's lock only while no lead event is waiting for it (waiting events announce themselves), instead of relying on a 75 ms timing rule: the drain steps aside while an event waiting for the lock keeps polling (within 250 ms), apart from the moment before a waiter's first try fails.
-- A subagent that names no plan item now has its final report posted on the plan parent by its own Stop, when the lead's session binds within the Stop's wait; if that bind fails or runs out of the wait, a detached process of at most 30 seconds takes the conversation's lock, binds the lead and posts the report, so it no longer waits for a lead event that may never come (agy sends none at the end of a conversation). The process holds the conversation's lock for at most 10 seconds at a time and lets go of it between its attempts, so a lead event that arrives meanwhile gets the lock within its 16-second wait, and the report is posted once. With Kata down throughout, the report waits for the lead's next event, as before.
-
-#### Session
-
-- A session whose bind fails no longer saves an empty plan over its saved one: an unreachable Kata leaves the lead on its saved parent and tasks with only the Kata step retried, and a subagent's report waits for the lead's bind instead of making a second plan parent.
+- A subagent that names no plan item now has its final report posted on the plan parent without waiting for a lead event that may never come (agy sends none at the end of a conversation).
+  - Its Stop binds the lead's session; when that bind fails or runs out of the Stop's wait, a detached process of at most 30 seconds binds the lead and posts the report, once.
+  - That process holds the conversation's lock for at most 10 seconds at a time, with a pause between holds, and steps aside while a waiting lead event keeps polling for it, so a lead event still gets the lock within its 16-second wait.
+  - With Kata down throughout, the report waits for the lead's next event, as before.
 
 ## [0.5.0] - 2026-12-15
 
