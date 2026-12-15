@@ -6,8 +6,12 @@ All notable changes to `@dangerboi/kata-pi` are listed here. The format follows 
 
 ### Fixed
 
+- A hub outage no longer re-runs the held plan parent's Kata step on every call: the retry backs off from 15 seconds to 5 minutes (a todo view or `/kata status` retries at once), and the status shows the held plan while the hub is unreachable.
+
 #### Delegates
 
+- `pi auth`, `pi mcp`, and a pi command with `--list-models`, `--export`, `--help` or `--version` anywhere among its arguments no longer count as child launches.
+- A pi lead whose bind has not settled and that either has a stored plan parent or could not read its saved state refuses its first agent launch of the session ("retry the launch") and binds again first, so the retried launch gets the stored parent instead of an automatic one.
 - A subagent that ran untracked and exited with its report not yet posted (the lead had no plan parent at that moment) is kept when the session ends, so a resumed session posts the report instead of losing it.
 
 #### Session

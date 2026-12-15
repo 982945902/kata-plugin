@@ -3,7 +3,7 @@ import { readFile as readFile3 } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync, realpathSync as realpathSync2 } from "node:fs";
+import { realpathSync as realpathSync2 } from "node:fs";
 
 // core/limits.ts
 var OMP_HANDLER_BUDGET_MS = 30000;
@@ -22,6 +22,8 @@ var LIMITS = {
   fileStartWaitHermesMs: 2000,
   shutdownMs: 1e4,
   cleanupMs: 15000,
+  hubRetryMs: 15000,
+  hubRetryMaxMs: 300000,
   switchAuditStartMs: 2000,
   switchAuditMs: 25000,
   delegateShutdownMs: 3000,
@@ -3385,6 +3387,7 @@ function createSessionView(e) {
   }
   async function sessionView(ctx, opts = {}) {
     await pingKata(ctx.cwd);
+    await e.retryHeld(ctx);
     const parent = state.plan.parent, down = state.scope === "down";
     const identity = down ? { error: state.outage } : await actor(NO_JOB, ctx.cwd).then((who) => ({ who, error: undefined }), (error) => ({ who: undefined, error: messageOf(error) }));
     const read = down || opts.nativeInbox ? undefined : await sessionInbox(ctx);
@@ -3417,6 +3420,7 @@ function createSessionView(e) {
       scope: state.scope,
       outage: state.outage,
       outageKind,
+      ...state.hubOutage && currentId() === sessionIdOf(ctx) ? { hubOutage: { parent: state.plan.parent } } : {},
       project: parent ? projectOf(parent) : e.candidate(ctx.cwd).project ?? await e.workspaceProject(ctx.cwd),
       actor: identity.who,
       actorError: identity.error,
@@ -8859,6 +8863,7 @@ var newState = (workspace) => ({
   held: undefined,
   settled: false,
   pending: undefined,
+  hubOutage: undefined,
   boundAgent: undefined,
   sessionTeammate: undefined,
   assignedRef: undefined,
@@ -10724,23 +10729,39 @@ ${task.content}` : task.ref || task.content;
   }
   const forkSource = (ctx) => forkSourceOf(ctx.sessionManager?.getHeader?.()?.parentSession);
   let retrying = false;
-  async function retryKata(job, ctx) {
+  async function retryKata(job, ctx, force = false) {
     const pending = state.pending;
     if (!pending || retrying || currentId !== sessionIdOf(ctx))
       return false;
+    const inWindow = !!state.hubOutage && now() < state.hubOutage.retryAfter;
+    if (!force && inWindow)
+      return false;
     retrying = true;
+    const found = force && inWindow ? state.hubOutage : undefined;
     try {
       if (!await probe(job, ctx.cwd) || state.pending !== pending)
         return false;
       await pending.run(job);
+      if (state.pending !== pending)
+        state.hubOutage = undefined;
+      else if (found && state.hubOutage)
+        state.hubOutage = found;
     } catch (error) {
       debug(error);
+      if (state.pending !== pending)
+        state.hubOutage = undefined;
       if (isUnusable(error)) {
         wentDown(error);
+        if (state.pending === pending) {
+          holdAgainst(error);
+          if (found && isHubOutage(error))
+            state.hubOutage = found;
+        }
         if (state.held)
           state.plan = { ...state.held, tasks: withNamed(state.held.tasks) };
       } else {
         state.pending = undefined;
+        state.hubOutage = undefined;
         state.bound = false;
         state.restored = false;
         return true;
@@ -10750,8 +10771,16 @@ ${task.content}` : task.ref || task.content;
     }
     return false;
   }
-  async function parentReady(job, ctx) {
-    if (await retryKata(job, ctx) && main(ctx))
+  function holdAgainst(error) {
+    if (!isHubOutage(error)) {
+      state.hubOutage = undefined;
+      return;
+    }
+    const delay = state.hubOutage ? Math.min(state.hubOutage.delay * 2, LIMITS.hubRetryMaxMs) : LIMITS.hubRetryMs;
+    state.hubOutage = { retryAfter: now() + delay, delay };
+  }
+  async function parentReady(job, ctx, force = false) {
+    if (await retryKata(job, ctx, force) && main(ctx))
       await enter(job, ctx, { replay: false }).catch(debug);
   }
   async function unsettledParent(job, ctx) {
@@ -10874,6 +10903,7 @@ ${task.content}` : task.ref || task.content;
           state.held = held;
           state.plan = { ...held, tasks: withNamed(kept) };
           wentDown(refused.error);
+          holdAgainst(refused.error);
           if (replay && !retrying)
             await drain(job);
           state.pending = kataStep;
@@ -10962,6 +10992,7 @@ ${task.content}` : task.ref || task.content;
     if (stepping)
       return;
     state.pending = undefined;
+    state.hubOutage = undefined;
     state.held = undefined;
     state.settled = true;
   }
@@ -11970,16 +12001,16 @@ ${task.content}` : task.ref || task.content;
     }
   }
   const enter = (job, ctx, opts = {}) => options.entersEarly && main(ctx) && currentId !== sessionIdOf(ctx) ? enterSession(job, ctx, {}, opts) : bind(job, ctx, opts);
-  async function enterPlan(job, ctx, opts = {}) {
+  async function enterPlan(job, ctx, opts = {}, force = false) {
     if (state.bound && currentId === sessionIdOf(ctx))
-      await retryKata(job, ctx);
+      await retryKata(job, ctx, force);
     if (!state.bound || currentId !== sessionIdOf(ctx))
       await enter(job, ctx, opts);
     currentCtx = ctx;
     nativeMirror.nativeFromBranch(ctx);
     currentId ||= sessionIdOf(ctx);
   }
-  async function apply(job, params, ctx, call = newCall()) {
+  async function apply(job, params, ctx, call = newCall(), force = false) {
     if (givenBody(params.body) !== undefined) {
       const items = params.items?.length ? params.items : params.task ? [params.task] : [];
       if (params.op === "init" && params.ref)
@@ -11991,7 +12022,7 @@ ${task.content}` : task.ref || task.content;
       if (params.op !== "init" && params.op !== "append")
         throw new Error(bodyNotForOpLine(params.op));
     }
-    await enterPlan(job, ctx, { replay: params.op === "view", initRef: params.ref ?? (!state.bound ? state.requestedRef : undefined) });
+    await enterPlan(job, ctx, { replay: params.op === "view", initRef: params.ref ?? (!state.bound ? state.requestedRef : undefined) }, force);
     if (state.plan.local) {
       try {
         await replayLocal(job, ctx);
@@ -12332,7 +12363,7 @@ ${planText}` : planText;
   }
   const unassigned = (ctx) => !main(ctx) && !delegates.assignment(ctx);
   const entryRefusal = (ctx) => state.boundAgent && state.boundAgent !== agentKey(ctx) ? "identity" : unassigned(ctx) ? "unassigned" : undefined;
-  function todoCall(params, ctx, within, { quiet = false } = {}) {
+  function todoCall(params, ctx, within, { quiet = false, force = false } = {}) {
     return serial(async (job) => {
       const call = newCall();
       const refusal = entryRefusal(ctx);
@@ -12343,7 +12374,7 @@ ${planText}` : planText;
       try {
         if (refusal === "unassigned")
           throw new Error(delegates.unassigned(ctx));
-        const planText = await apply(job, params, ctx, call);
+        const planText = await apply(job, params, ctx, call, force);
         const notices = params.op === "view" || quiet ? [] : await namedParentNotices(job, ctx);
         const { delegate, lead } = quiet ? { delegate: [], lead: [] } : await owedNotices(ctx);
         const owed = delegate.map(noticeLine), queued = lead;
@@ -12394,11 +12425,11 @@ ${planText}` : planText;
       return;
     return nativePlanText(state.plan, wording, delegation);
   }
-  async function execute(params, ctx, within, quiet = false) {
+  async function execute(params, ctx, within, quiet = false, force = false) {
     const shape = todoInputProblem(params);
     if (shape)
       return { text: shape, body: shape, told: [], notice: shape, failed: "error" };
-    const outcome = await todoCall(params, ctx, within, { quiet });
+    const outcome = await todoCall(params, ctx, within, { quiet, force });
     return outcome.failed === "identity" ? outcome : { ...outcome, view: view() };
   }
   function claimWhy(note) {
@@ -12412,9 +12443,11 @@ ${planText}` : planText;
       return "folder";
     return note.outcome ?? "pending";
   }
-  const viewNotice = async (ctx) => {
+  const viewNotice = async (ctx, { force = false } = {}) => {
     if (!main(ctx))
       return "";
+    if (force && state.pending)
+      await serial((job) => parentReady(job, ctx, true)).catch(debug);
     const { delegate, lead } = await owedNotices(ctx);
     return [...delegate.map(noticeLine), ...lead].join(`
 `);
@@ -12498,7 +12531,7 @@ ${planText}` : planText;
     if (sub !== "" && !TODO_COMMANDS.includes(sub))
       return { text: commandUnavailableLine(sub, TODO_COMMANDS), changed: false };
     const params = supported[sub];
-    const { text, notice, failed, pending } = await todoCall(params, ctx, NO_JOB, { quiet: true });
+    const { text, notice, failed, pending } = await todoCall(params, ctx, NO_JOB, { quiet: true, force: true });
     return { text: failed || pending ? notice : text, changed: !failed && !pending && sub !== "" };
   }
   async function observeToolResult(event, ctx) {
@@ -12682,7 +12715,7 @@ ${planText}` : planText;
     await adopt(job, ref, ctx, workspace);
     return await startParentAttention(job) === "started";
   };
-  const lead = () => ({ parent: state.plan.parent, workspace: state.plan.workspace, label: state.plan.label, settled: state.settled });
+  const lead = () => ({ parent: state.plan.parent, workspace: state.plan.workspace, label: state.plan.label, settled: state.settled, restoring: !state.restored || !!state.held });
   const see = (ctx) => {
     if (main(ctx) || !currentCtx || !main(currentCtx))
       currentCtx = ctx;
@@ -12782,6 +12815,7 @@ ${planText}` : planText;
     askKata,
     wentDown,
     actor,
+    retryHeld: (ctx) => state.hubOutage && main(ctx) ? serial((job) => parentReady(job, ctx, true)).catch(debug) : Promise.resolve(),
     actorConfirmed: (id) => issues.confirmed(id),
     candidate,
     workspaceProject,
@@ -13002,9 +13036,16 @@ ${planText}` : planText;
         see(ctx);
         if (call.startsChild && main(ctx))
           await serial(async (job) => {
-            if (currentId === undefined)
-              await enter(job, ctx);
-            await parentReady(job, ctx);
+            const fresh = currentId === undefined;
+            const entering = fresh || currentId === sessionIdOf(ctx) && !state.bound;
+            if (entering)
+              await enter(job, ctx).catch((error) => {
+                if (fresh)
+                  throw error;
+                debug(error);
+              });
+            else
+              await parentReady(job, ctx);
             if (state.settled)
               await ensureParent(job, { delegated: true, claimed: true }, ctx);
           });
@@ -13041,7 +13082,7 @@ ${planText}` : planText;
       refs: (ctx) => ({ refs: [...knownRefs(ctx)], projects: [...touched.learnedProjects] })
     },
     todo: {
-      apply: (ctx, op, params, { within = NO_JOB, quiet = false } = {}) => execute({ ...params, op }, ctx, within, quiet),
+      apply: (ctx, op, params, { within = NO_JOB, quiet = false, force = false } = {}) => execute({ ...params, op }, ctx, within, quiet, force),
       tell: (ctx, key, line) => tellLead(key, line, ctx),
       section: todoSection,
       seen: (content) => {
@@ -13299,28 +13340,87 @@ async function reap(lock) {
   if (gone !== undefined)
     await evict(lock, gone);
 }
-async function takeLock(lock, id, waitMs) {
+var WAITER_FRESH_MS = 250;
+var markerPrefix = (lock) => `${path2.basename(lock)}.waiter-`;
+async function announce(lock, marker) {
+  const temporary = path2.join(path2.dirname(lock), `.${path2.basename(lock)}.w-${unique()}.tmp`);
+  try {
+    await writeFile(temporary, String(Date.now()));
+    await rename(temporary, marker);
+  } catch {
+    await rm(temporary, { force: true }).catch(() => {
+      return;
+    });
+  }
+}
+async function waiterFresh(lock) {
+  const names = (await readdir(path2.dirname(lock)).catch(() => [])).filter((name) => name.startsWith(markerPrefix(lock)));
+  let fresh = false;
+  for (const name of names) {
+    const file = path2.join(path2.dirname(lock), name);
+    const pid = Number(name.slice(markerPrefix(lock).length).split("-")[0]);
+    const text = await readFile2(file, "utf8").catch(() => {
+      return;
+    });
+    if (text === undefined)
+      continue;
+    const age = Date.now() - Number(text);
+    if (!processAlive(pid) || age > LIMITS.fileLockMaxAgeMs) {
+      await rm(file, { force: true }).catch(() => {
+        return;
+      });
+      continue;
+    }
+    if (age >= 0 && age <= WAITER_FRESH_MS)
+      fresh = true;
+  }
+  return fresh;
+}
+async function takeLock(lock, id, waitMs, polite) {
   await mkdir(path2.dirname(lock), { recursive: true });
   const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
   const deadline = Date.now() + waitMs;
-  for (;; ) {
-    const staging = `${lock}.${unique()}.new`;
-    await mkdir(staging);
-    try {
-      await writeFile(path2.join(staging, "owner"), token);
-      await rename(staging, lock);
-      return token;
-    } catch (error) {
-      await rm(staging, { recursive: true, force: true }).catch(() => {
+  const marker = polite ? undefined : `${lock}.waiter-${unique()}`;
+  let announced = false;
+  try {
+    for (;; ) {
+      if (polite) {
+        await reap(lock);
+        if (await waiterFresh(lock)) {
+          if (Date.now() >= deadline)
+            throw new LockTimeout(id);
+          await sleep(Math.min(25, deadline - Date.now()));
+          continue;
+        }
+      }
+      const staging = `${lock}.${unique()}.new`;
+      await mkdir(staging);
+      try {
+        await writeFile(path2.join(staging, "owner"), token);
+        await rename(staging, lock);
+        return token;
+      } catch (error) {
+        await rm(staging, { recursive: true, force: true }).catch(() => {
+          return;
+        });
+        if (!CONTENDED.has(error.code ?? ""))
+          throw error;
+      }
+      if (marker) {
+        announced = true;
+        await announce(lock, marker);
+      }
+      if (!polite)
+        await reap(lock);
+      if (Date.now() >= deadline)
+        throw new LockTimeout(id);
+      await sleep(Math.min(25, deadline - Date.now()));
+    }
+  } finally {
+    if (announced)
+      await rm(marker, { force: true }).catch(() => {
         return;
       });
-      if (!CONTENDED.has(error.code ?? ""))
-        throw error;
-    }
-    await reap(lock);
-    if (Date.now() >= deadline)
-      throw new LockTimeout(id);
-    await sleep(Math.min(25, deadline - Date.now()));
   }
 }
 var STATE_VERSION = 1;
@@ -13370,8 +13470,8 @@ function fileStore(dir) {
       throw error;
     });
   };
-  async function acquire(id, waitMs) {
-    const lock = lockOf(id), token = await takeLock(lock, id, waitMs);
+  async function acquire(id, waitMs, options = {}) {
+    const lock = lockOf(id), token = await takeLock(lock, id, waitMs, !!options.polite);
     let released = false, writes = Promise.resolve();
     const queued = (job) => {
       const run = writes.then(job, job);
@@ -13426,9 +13526,8 @@ function fileStore(dir) {
     fileOf,
     lockOf,
     acquire,
-    reapLock: (id) => reap(lockOf(id)),
-    async locked(id, waitMs, run) {
-      const lock = await acquire(id, waitMs);
+    async locked(id, waitMs, run, options) {
+      const lock = await acquire(id, waitMs, options);
       try {
         return await run(lock);
       } finally {
@@ -13709,7 +13808,7 @@ var str2 = (value) => typeof value === "string" ? value : undefined;
 var DRAIN_MS = 30000;
 var DRAIN_HOLD_MS = 1e4;
 var DRAIN_PAUSE_MS = 500;
-var DRAIN_YIELD_MS = 75;
+var DRAIN_LOCK_WAIT_MS = 1000;
 var SPAWN_TTL = 3000;
 var store = () => fileStore(dataRoot("kata-antigravity"));
 var childRootName = (id) => `child-${createHash("sha256").update(id).digest("hex")}.root`;
@@ -13791,7 +13890,7 @@ async function withCore(event, deadline, claim, fn) {
       released = true;
       root.session.halt();
     }
-  });
+  }, { polite: !!claim.polite });
 }
 async function preToolUse({ core, root, ctx, state, child }, event) {
   const name = event.toolCall?.name, args = event.toolCall?.args ?? {};
@@ -13970,18 +14069,9 @@ async function drainAttempts(rootId, cwd, now, deadline) {
     await new Promise((resolve) => setTimeout(resolve, DRAIN_PAUSE_MS));
     if (deadline - now() < 4000)
       return;
-    const lock = store().lockOf(rootId);
-    await store().reapLock(rootId).catch(() => {
-      return;
-    });
-    if (existsSync(lock))
-      continue;
-    await new Promise((resolve) => setTimeout(resolve, DRAIN_YIELD_MS));
-    if (existsSync(lock))
-      continue;
     const began = now(), until = Math.min(deadline, began + DRAIN_HOLD_MS);
     const bind = { wait: null };
-    const claim = { now, lockWaitMs: 0, startWait: (root) => bind.wait = root.delegates.cleanupPending() ? Math.max(0, until - claim.now() - 2000) : null };
+    const claim = { now, lockWaitMs: DRAIN_LOCK_WAIT_MS, polite: true, startWait: (root) => bind.wait = root.delegates.cleanupPending() ? Math.max(0, until - claim.now() - 2000) : null };
     await withCore({ hookEventName: "Drain", conversationId: rootId, rootConversationId: rootId, cwd }, until, claim, async () => {
       return;
     }).catch(() => {

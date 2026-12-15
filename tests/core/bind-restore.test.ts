@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { delegatesFixture } from "./delegates-fixture";
 import { daemonUnavailable, federationOffline } from "../support/kata-errors";
 import { snapshotEntry } from "../../core/saved-state";
+import { LIMITS } from "../../core/limits";
+import { statusText } from "../../core/session-status";
 
 // A lead's bind restores the saved snapshot and parent before it asks Kata anything; a bind that fails keeps the last good snapshot.
 const { show, fault, lead, deleteIssue, PROJECT, ticketRef, sessionParents, reportsOf, reopenings, resume } = delegatesFixture();
@@ -352,4 +354,140 @@ test("a core that never entered a resumed session restores the stored parent on 
   const got = await b.core.tools.call(b.ctx, { startsChild: true });
   expect(got.parent).toBe(parent);
   expect(await openParents(a.id)).toEqual(before);
+});
+
+const heldDuringHubOutage = async () => {
+  const a = lead(); await a.plan(["First"]);
+  const b = lead({ entries: a.entries, id: a.id });
+  let shows = 0, offline = true;
+  fault.refuse = args => { if (args[0] !== "show" || !offline) return undefined; shows++; return federationOffline(); };
+  await b.view().catch(() => {});
+  return { b, shows: () => shows, restore: () => { offline = false; } };
+};
+
+// The shows one unforced todo call makes; the call's own reads are the same every time, so a retry of the held step shows as more.
+const showsOf = async (b: ReturnType<typeof lead>, shows: () => number) => {
+  const before = shows();
+  await b.core.todo.apply(b.ctx, "start", { task: "First" }).catch(() => {});
+  return shows() - before;
+};
+
+test("a held step that failed on a hub outage is not retried by later calls inside the backoff window", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const first = await showsOf(b, shows);
+  expect(await showsOf(b, shows)).toBe(first);
+  expect(await showsOf(b, shows)).toBe(first);
+  fault.skew = 16_000;
+  expect(await showsOf(b, shows)).toBeGreaterThan(first);
+});
+
+test("a held step is retried by an unforced call once the clock passes the backoff", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const before = shows();
+  fault.skew = 16_000;
+  await b.core.todo.apply(b.ctx, "start", { task: "First" }).catch(() => {});
+  expect(shows()).toBeGreaterThan(before);
+});
+
+test("the backoff doubles with each failed retry", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const inside = await showsOf(b, shows);
+  fault.skew = 16_000;
+  expect(await showsOf(b, shows)).toBeGreaterThan(inside);
+  fault.skew = 16_000 + 20_000;
+  expect(await showsOf(b, shows)).toBe(inside);
+  fault.skew = 16_000 + 31_000;
+  expect(await showsOf(b, shows)).toBeGreaterThan(inside);
+});
+
+test("the backoff stops doubling at the five-minute cap", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const inside = await showsOf(b, shows);
+  let skew = 0;
+  for (const delay of [15_000, 30_000, 60_000, 120_000, 240_000]) {
+    fault.skew = skew += delay;
+    expect(await showsOf(b, shows)).toBeGreaterThan(inside);
+  }
+  fault.skew = skew += LIMITS.hubRetryMaxMs - 1_000;
+  expect(await showsOf(b, shows)).toBe(inside);
+  fault.skew = skew += 1_000;
+  expect(await showsOf(b, shows)).toBeGreaterThan(inside);
+});
+
+test("a todo view retries the held step at once, inside the backoff window", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const before = shows();
+  await b.view().catch(() => {});
+  expect(shows()).toBeGreaterThan(before);
+});
+
+test("omp's native view retries the held step at once only when forced, and the host's own view leaves it", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const before = shows();
+  await b.core.todo.view(b.ctx).catch(() => {});
+  expect(shows()).toBe(before);
+  await b.core.todo.view(b.ctx, { force: true }).catch(() => {});
+  expect(shows()).toBeGreaterThan(before);
+});
+
+test("the status view shows the held step's hub outage while the scope stays as it is, and shows none once a retry succeeds", async () => {
+  const { b, restore } = await heldDuringHubOutage();
+  const down = await b.core.session.view(b.ctx);
+  expect(down.hubOutage).toBeDefined();
+  expect(down.outage).toBeFalsy();
+  expect(statusText(down)).toContain("Kata's hub is unreachable, retrying");
+  restore();
+  const up = await b.core.session.view(b.ctx);
+  expect(up.hubOutage).toBeUndefined();
+  expect(statusText(up)).not.toContain("hub is unreachable");
+});
+
+test("a read the host makes for itself, not the model's view, leaves the held step inside the backoff window", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const before = shows();
+  await b.core.todo.apply(b.ctx, "view", {}, { quiet: true }).catch(() => {});
+  const internal = shows() - before;
+  const mid = shows();
+  await b.view().catch(() => {});
+  expect(shows() - mid).toBeGreaterThan(internal);
+});
+
+test("a retry forced inside the backoff window that fails again keeps the wait it found", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const inside = await showsOf(b, shows);
+  await b.view().catch(() => {});
+  fault.skew = 16_000;
+  expect(await showsOf(b, shows)).toBeGreaterThan(inside);
+});
+
+test("a shutdown inside the backoff window leaves the held step alone", async () => {
+  const { b, shows } = await heldDuringHubOutage();
+  const before = shows();
+  await b.core.session.shutdown(b.ctx);
+  const within = shows() - before;
+  const mid = shows();
+  fault.skew = 16_000;
+  await b.core.session.shutdown(b.ctx);
+  expect(shows() - mid).toBeGreaterThan(within);
+});
+
+test("a held step that ends because the plan took another parent no longer shows the hub outage", async () => {
+  const other = await ticketRef("Other epic");
+  const a = lead(); const parent = await a.plan(["First"]);
+  const b = lead({ entries: a.entries, id: a.id });
+  fault.refuse = args => args[0] === "show" && args.includes(parent) ? federationOffline() : undefined;
+  await b.view().catch(() => {});
+  expect((await b.core.session.view(b.ctx)).hubOutage).toBeDefined();
+  fault.refuse = undefined;
+  const result = await b.core.todo.apply(b.ctx, "init", { ref: other, items: ["Next"] });
+  expect(result.failed, result.text).toBeFalsy();
+  fault.refuse = args => args[0] === "show" && args.includes(parent) ? federationOffline() : undefined;
+  expect((await b.core.session.view(b.ctx)).hubOutage).toBeUndefined();
+});
+
+test("the status of another session does not show the held step's hub outage", async () => {
+  const { b } = await heldDuringHubOutage();
+  const other = lead();
+  await other.view();
+  expect((await b.core.session.view(other.ctx)).hubOutage).toBeUndefined();
 });

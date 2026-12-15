@@ -751,26 +751,44 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	// Runs the Kata step a failed bind left (see `bind`) once Kata answers again, without the restore. Every caller runs in the serial queue; `retrying` keeps one that the step itself reaches from starting it again.
 	// A Kata that is unreachable again keeps the step pending. Any other failure is the step's final answer: the bind starts over (`restored` false, so no save until it restored) and the next bind uses its caller's own ref.
 	let retrying = false;
-	async function retryKata(job: Job, ctx: HostContext): Promise<boolean> {
+	// A hub outage backs the step's retry off (see `holdAgainst`); `force` (the model's own todo view, the user's /todo and /kata status) retries at once.
+	async function retryKata(job: Job, ctx: HostContext, force = false): Promise<boolean> {
 		const pending = state.pending;
 		if (!pending || retrying || currentId !== sid(ctx)) return false;
+		const inWindow = !!state.hubOutage && now() < state.hubOutage.retryAfter;
+		if (!force && inWindow) return false;
 		retrying = true;
+		// A retry forced inside the backoff window that fails again keeps the wait it found.
+		const found = force && inWindow ? state.hubOutage : undefined;
 		try {
 			if (!await probe(job, ctx.cwd) || state.pending !== pending) return false;
 			await pending.run(job);
+			if (state.pending !== pending) state.hubOutage = undefined;
+			else if (found && state.hubOutage) state.hubOutage = found;
 		} catch (error) {
 			debug(error);
+			if (state.pending !== pending) state.hubOutage = undefined;
 			if (isUnusable(error)) {
 				wentDown(error);
+				if (state.pending === pending) {
+					holdAgainst(error);
+					if (found && isHubOutage(error)) state.hubOutage = found;
+				}
 				if (state.held) state.plan = { ...state.held, tasks: withNamed(state.held.tasks) };
-			} else { state.pending = undefined; state.bound = false; state.restored = false; return true; }
+			} else { state.pending = undefined; state.hubOutage = undefined; state.bound = false; state.restored = false; return true; }
 		} finally { retrying = false; }
 		return false;
 	}
+	// The held step failed with `error`: a hub outage waits 15 s before the next unforced retry, then twice as long each time it fails again, to 5 min; any other failure keeps no wait.
+	function holdAgainst(error: unknown) {
+		if (!isHubOutage(error)) { state.hubOutage = undefined; return; }
+		const delay = state.hubOutage ? Math.min(state.hubOutage.delay * 2, LIMITS.hubRetryMaxMs) : LIMITS.hubRetryMs;
+		state.hubOutage = { retryAfter: now() + delay, delay };
+	}
 
 	// Every consumer of the plan parent that is not a todo call (a report, a child start, a shutdown) passes here first: the step a refused bind left runs again, and a bind it ended starts over.
-	async function parentReady(job: Job, ctx: HostContext): Promise<void> {
-		if (await retryKata(job, ctx) && main(ctx)) await enter(job, ctx, { replay: false }).catch(debug);
+	async function parentReady(job: Job, ctx: HostContext, force = false): Promise<void> {
+		if (await retryKata(job, ctx, force) && main(ctx)) await enter(job, ctx, { replay: false }).catch(debug);
 	}
 
 	// While the lead's bind has not settled, a report may still post on the session's own open automatic parent, which the bind would find as well; an explicit or stored parent waits for the bind.
@@ -863,6 +881,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 					state.held = held;
 					state.plan = { ...held, tasks: withNamed(kept) };
 					wentDown(refused.error);
+					holdAgainst(refused.error);
 					// The bind's own drain runs before the step is pending, so no report it settles can start a retry inside it.
 					if (replay && !retrying) await drain(job);
 					state.pending = kataStep;
@@ -948,7 +967,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	let stepping = false;
 	function releaseStep() {
 		if (stepping) return;
-		state.pending = undefined; state.held = undefined; state.settled = true;
+		state.pending = undefined; state.hubOutage = undefined; state.held = undefined; state.settled = true;
 	}
 
 	function setParent(binding: Binding) {
@@ -1824,15 +1843,15 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	const enter = (job: Job, ctx: HostContext, opts: BindOptions = {}): Promise<void> =>
 		options.entersEarly && main(ctx) && currentId !== sid(ctx) ? enterSession(job, ctx, {}, opts) : bind(job, ctx, opts);
 
-	async function enterPlan(job: Job, ctx: HostContext, opts: BindOptions = {}): Promise<void> {
-		if (state.bound && currentId === sid(ctx)) await retryKata(job, ctx);
+	async function enterPlan(job: Job, ctx: HostContext, opts: BindOptions = {}, force = false): Promise<void> {
+		if (state.bound && currentId === sid(ctx)) await retryKata(job, ctx, force);
 		if (!state.bound || currentId !== sid(ctx)) await enter(job, ctx, opts);
 		currentCtx = ctx;
 		nativeMirror.nativeFromBranch(ctx);
 		currentId ||= sid(ctx);
 	}
 
-	async function apply(job: Job, params: PlanParams, ctx: HostContext, call: Call = newCall()): Promise<string> {
+	async function apply(job: Job, params: PlanParams, ctx: HostContext, call: Call = newCall(), force = false): Promise<string> {
 		if (givenBody(params.body) !== undefined) {
 			const items: string[] = params.items?.length ? params.items : params.task ? [params.task] : [];
 			if (params.op === "init" && params.ref) throw new Error(BODY_WITH_REF);
@@ -1840,7 +1859,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			if (params.op === "append" && itemTicket(items[0])) throw new Error(BODY_TICKET_ITEM);
 			if (params.op !== "init" && params.op !== "append") throw new Error(bodyNotForOpLine(params.op));
 		}
-		await enterPlan(job, ctx, { replay: params.op === "view", initRef: params.ref ?? (!state.bound ? state.requestedRef : undefined) });
+		await enterPlan(job, ctx, { replay: params.op === "view", initRef: params.ref ?? (!state.bound ? state.requestedRef : undefined) }, force);
 		if (state.plan.local) {
 			try { await replayLocal(job, ctx); }
 			catch (error) { if (params.op !== "view") throw new Error(replayFailedLine(messageOf(error)), { cause: error }); }
@@ -2133,7 +2152,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	const entryRefusal = (ctx: HostContext): "identity" | "unassigned" | undefined =>
 		state.boundAgent && state.boundAgent !== agentKey(ctx) ? "identity" : unassigned(ctx) ? "unassigned" : undefined;
 	// `quiet`: a /todo of the user, or a call whose result no one reads: it neither says the lead's owed lines nor uses them up.
-	function todoCall(params: PlanParams, ctx: HostContext, within: Job, { quiet = false }: { quiet?: boolean } = {}): Promise<TodoOutcome> {
+	function todoCall(params: PlanParams, ctx: HostContext, within: Job, { quiet = false, force = false }: { quiet?: boolean; force?: boolean } = {}): Promise<TodoOutcome> {
 		return serial(async (job): Promise<TodoOutcome> => {
 			const call = newCall();
 			const refusal = entryRefusal(ctx);
@@ -2143,7 +2162,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			}
 			try {
 				if (refusal === "unassigned") throw new Error(delegates.unassigned(ctx));
-				const planText = await apply(job, params, ctx, call);
+				const planText = await apply(job, params, ctx, call, force);
 				// A view carries the owed one-time lines like any result (a lead that only views its plan still hears of a delegate); a quiet call (the user's /todo) is not shown, and neither says nor uses them up.
 				// The parent's own lines (`namedParentNotices`) stay with the results that change the plan.
 				const notices = params.op === "view" || quiet ? [] : await namedParentNotices(job, ctx);
@@ -2201,10 +2220,10 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	}
 
 	// One `todo` call of the tool: the input is checked against the tool's schema first, whatever the host did.
-	async function execute(params: unknown, ctx: HostContext, within: Job, quiet = false): Promise<TodoResult> {
+	async function execute(params: unknown, ctx: HostContext, within: Job, quiet = false, force = false): Promise<TodoResult> {
 		const shape = todoInputProblem(params);
 		if (shape) return { text: shape, body: shape, told: [], notice: shape, failed: "error" };
-		const outcome = await todoCall(params as PlanParams, ctx, within, { quiet });
+		const outcome = await todoCall(params as PlanParams, ctx, within, { quiet, force });
 		return outcome.failed === "identity" ? outcome : { ...outcome, view: view() };
 	}
 
@@ -2218,8 +2237,10 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 
 	// The owed one-time lines a main session's `view` of its plan carries (omp's native `todo` view): the finding, untracked and queued lead lines, with no mirror pass or plan wait.
 	// Taken like any result's, so they are told once; "" when none is owed or the session is a delegate's.
-	const viewNotice = async (ctx: HostContext): Promise<string> => {
+	// `force`: the model's own view first retries a held Kata step at once, inside a hub outage's backoff.
+	const viewNotice = async (ctx: HostContext, { force = false }: { force?: boolean } = {}): Promise<string> => {
 		if (!main(ctx)) return "";
+		if (force && state.pending) await serial(job => parentReady(job, ctx, true)).catch(debug);
 		const { delegate, lead } = await owedNotices(ctx);
 		return [...delegate.map(noticeLine), ...lead].join("\n");
 	};
@@ -2300,7 +2321,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		};
 		if (sub !== "" && !(TODO_COMMANDS as readonly string[]).includes(sub)) return { text: commandUnavailableLine(sub, TODO_COMMANDS), changed: false };
 		const params = supported[sub as keyof typeof supported];
-		const { text, notice, failed, pending } = await todoCall(params, ctx, NO_JOB, { quiet: true });
+		const { text, notice, failed, pending } = await todoCall(params, ctx, NO_JOB, { quiet: true, force: true });
 		return { text: failed || pending ? notice : text, changed: !failed && !pending && sub !== "" };
 	}
 
@@ -2459,7 +2480,8 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	const startParentAttention = async (job: Job): Promise<ParentStart> => configuredRef() || !state.plan.parent || state.plan.auto ? "skipped" : attention.startParent(job, state.plan.parent, state.plan.workspace);
 	const adoptParent = async (job: Job, ref: string, ctx: HostContext, workspace?: string) => { await adopt(job, ref, ctx, workspace); return await startParentAttention(job) === "started"; };
 
-	const lead = (): Lead => ({ parent: state.plan.parent, workspace: state.plan.workspace, label: state.plan.label, settled: state.settled });
+	// `restoring`: a parent was stored for this session (or the restore never finished), so a bind that did not settle may still find one.
+	const lead = (): Lead => ({ parent: state.plan.parent, workspace: state.plan.workspace, label: state.plan.label, settled: state.settled, restoring: !state.restored || !!state.held });
 	// The lead stays attached to the main context: a sub identity can reach a main-session handler (omp's advisor).
 	const see = (ctx: HostContext) => { if (main(ctx) || !currentCtx || !main(currentCtx)) currentCtx = ctx; };
 	const rebind = async (ctx: HostContext): Promise<Lead> => {
@@ -2527,6 +2549,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	}
 
 	const sessionView = createSessionView({ state, touched: () => touched, currentId: () => currentId, platform, kata, attention, attentionRead: () => attentionRead, inbox: box, debug, probe, askKata, wentDown, actor,
+		retryHeld: ctx => state.hubOutage && main(ctx) ? serial(job => parentReady(job, ctx, true)).catch(debug) : Promise.resolve(),
 		actorConfirmed: id => issues.confirmed(id), candidate, workspaceProject, teammate: ownTeammate, configuredRef, refGuardOn, executable: options.executable,
 		executableSetting: options.executableSetting, debugFile: options.debugFile, get liveInbox() { return host.liveInbox; }, pluginVersion: options.pluginVersion, settingsReport: options.settingsReport });
 	const { agentHooks, agentHook, startupProblem } = sessionView;
@@ -2681,8 +2704,15 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			},
 			async call(ctx, call = {}) {
 				see(ctx);
-				// A core that has entered no session binds first (a fresh one has nothing to restore); a call carrying another session's context never switches it. A bind that has not settled makes no parent for the child (as `recordParent`); the parent the bind finds is bound when it settles.
-				if (call.startsChild && main(ctx)) await serial(async job => { if (currentId === undefined) await enter(job, ctx); await parentReady(job, ctx); if (state.settled) await ensureParent(job, { delegated: true, claimed: true }, ctx); });
+				// A core that has entered no session, or whose bind of this session did not complete, binds first (a fresh one has nothing to restore); a call carrying another session's context never switches it. A bind that has not settled makes no parent for the child (as `recordParent`); the parent the bind finds is bound when it settles.
+				if (call.startsChild && main(ctx)) await serial(async job => {
+					const fresh = currentId === undefined;
+					const entering = fresh || (currentId === sid(ctx) && !state.bound);
+					if (entering) await enter(job, ctx).catch(error => { if (fresh) throw error; debug(error); });
+					// A bind that just ran in this call has already made the Kata attempt; running its held step again would cost a second Kata timeout.
+					else await parentReady(job, ctx);
+					if (state.settled) await ensureParent(job, { delegated: true, claimed: true }, ctx);
+				});
 				return lead();
 			},
 			async result(ctx, event) {
@@ -2709,7 +2739,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			refs: ctx => ({ refs: [...knownRefs(ctx)], projects: [...touched.learnedProjects] }),
 		},
 		todo: {
-			apply: (ctx, op, params, { within = NO_JOB, quiet = false } = {}) => execute({ ...params, op }, ctx, within, quiet),
+			apply: (ctx, op, params, { within = NO_JOB, quiet = false, force = false } = {}) => execute({ ...params, op }, ctx, within, quiet, force),
 			tell: (ctx, key, line) => tellLead(key, line, ctx),
 			section: todoSection,
 			seen: content => {

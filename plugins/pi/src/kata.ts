@@ -71,6 +71,7 @@ function parseParent(raw: string | undefined): PiParent | undefined {
 
 // The marker a pi-subagents lead hands this session through `options.extensionBindings`: the session is a child whatever process it runs in.
 const BINDING = "kata-pi/1";
+const UNBOUND_LEAD = "Kata has not bound this session's plan parent yet, so a child started now would get a parent of its own. Nothing was launched: retry the launch.";
 function boundParent(): PiParent | undefined {
 	try { const marker = JSON.parse(process.env.PI_SUBAGENT_EXTENSION_BINDINGS || "null")?.[BINDING]; return validMarker(marker) ? marker : undefined; }
 	catch { return undefined; }
@@ -102,11 +103,16 @@ function inheritsModel(argv: string[]): { model: boolean; thinking: boolean } {
 
 // A command that runs pi (by name or path) in command position, behind any prefix the shell lexer skips (`env`, `nohup`, `timeout 5`, assignments),
 // or inside a quoted script (`bash -c "pi -p ..."`), may launch a child that needs the lead's parent. Arguments such as `grep pi` or `which pi` do not.
+// Subcommands and flags of pi that start no agent.
+const NOT_A_RUN = new Set(["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"]);
+// Flags pi scans for among all its arguments up to `--` (everything after it is the prompt); each ends in an action that starts no agent.
+const NO_AGENT_FLAGS = new Set(["--version", "-v", "--help", "-h", "--list-models", "--export"]);
 const SHELL = /^(?:ba|z|da|k)?sh$/, SCRIPT_FLAG = /^-[a-z]*c$/;
+const flagArgs = <T extends { value: string }>(args: T[]): T[] => { const end = args.findIndex(word => word.value === "--"); return end < 0 ? args : args.slice(0, end); };
 export function launchesPi(command: string, nested = 0): boolean {
 	return provenSegments(command).some(({ words, context }) => {
 		const program = words[context.index]?.value.split("/").at(-1);
-		if (program === "pi") return true;
+		if (program === "pi") return !NOT_A_RUN.has(words[context.index + 1]?.value ?? "") && !flagArgs(words.slice(context.index + 1)).some(word => NO_AGENT_FLAGS.has(word.value) || word.value.startsWith("--export=") || word.value.startsWith("--list-models="));
 		const flag = program && SHELL.test(program) && nested < 2 ? words.findIndex((word, i) => i > context.index && SCRIPT_FLAG.test(word.value)) : -1;
 		const script = flag > 0 ? words[flag + 1]?.value : undefined;
 		return !!script && launchesPi(script, nested + 1);
@@ -223,6 +229,8 @@ export default async function piKata(pi: ExtensionAPI, runtime: { execKata: type
 	const fieldsOf = (input: Record<string, unknown>): Record<string, unknown> => input.workflow === undefined && isRecord(input.args) ? input.args : input;
 	// The `subagent` calls whose tasks are reserved, so the nested launches of a parallel workflow do not conflict with their own call's reservation.
 	const reservedCalls = new Set<string>();
+	// The sessions whose first child launch was refused for an unsettled bind.
+	const unboundRefused = new Set<string>();
 	async function subagentCall(event: { toolName: string; toolCallId: string; parentToolCallId?: string; input: Record<string, unknown> }, ctx: ExtensionContext) {
 		const main = role.kind !== "child";
 		const reserve = async (texts: string[]) => {
@@ -270,7 +278,7 @@ export default async function piKata(pi: ExtensionAPI, runtime: { execKata: type
 		parameters: Type.Unsafe<any>(TODO_SCHEMA),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			if (childParent() && current) await core.delegates.retryAssignment(current.id, { wake: false });
-			const result = await core.todo.apply(ctx, params.op, params);
+			const result = await core.todo.apply(ctx, params.op, params, { force: params.op === "view" });
 			if (role.kind !== "child") {
 				const plan = result.view;
 				if (plan?.workspace) lead = { parent: plan.parent, workspace: plan.workspace, label: plan.label };
@@ -320,8 +328,14 @@ export default async function piKata(pi: ExtensionAPI, runtime: { execKata: type
 		const bash = event.toolName === "bash" && typeof event.input.command === "string";
 		const subagent = event.toolName === "subagent" || event.toolName === "subagent_launch";
 		const launches = subagent && (event.toolName === "subagent_launch" || fieldsOf(event.input).action === undefined);
-		const next = await core.tools.call(ctx, { startsChild: role.kind !== "child" && ((bash && launchesPi(event.input.command as string)) || launches) });
+		const startsChild = role.kind !== "child" && ((bash && launchesPi(event.input.command as string)) || launches);
+		const next = await core.tools.call(ctx, { startsChild });
 		follow(next, ctx);
+		// A lead whose bind has not settled, has no parent and had one stored (and no explicit KATA_REF) would hand its child a parent made on the spot, which the stored parent then orphans: the first launch of a session is refused so a retry meets the bound parent.
+		if (startsChild && next.settled === false && !next.parent && next.restoring && !explicit && !unboundRefused.has(ctx.sessionManager.getSessionId())) {
+			unboundRefused.add(ctx.sessionManager.getSessionId());
+			return { block: true, reason: UNBOUND_LEAD };
+		}
 		if (subagent) { const refused = await subagentCall(event, ctx); if (refused) return refused; }
 		if (!bash || !childParent()) return;
 		const own = agent();
