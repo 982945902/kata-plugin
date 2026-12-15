@@ -8,7 +8,12 @@ All notable changes to the `kata-cc` Claude Code plugin are listed here. The for
 
 #### Delegates
 
+- A subagent that ran untracked and exited with its report not yet posted (the lead had no plan parent at that moment) is kept when the session ends, so a resumed session posts the report instead of losing it.
 - A subagent whose background command ends with its final response (a synchronous subagent's: the Bash result sets `backgroundEndsWithFinalResponse`, or says it is terminated when the agent gives its final response) no longer holds its issue at its turn end: the turn end is decided as if that command had not run, so with nothing else outstanding it is an exit, with the report and the hand-back of any subagent that ended without closing. The text counts only on a call that asked for the background; the field counts on any call. Any other background command still holds it.
+
+#### Session
+
+- A session whose bind fails no longer saves an empty plan over its saved one: an unreachable Kata leaves the lead on its saved parent and tasks with only the Kata step retried, and a subagent's report waits for the lead's bind instead of making a second plan parent.
 
 ## [3.9.0] - 2026-12-15
 

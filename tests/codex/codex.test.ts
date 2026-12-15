@@ -220,6 +220,7 @@ function planFixture(session: string, seed = true, titles = ["Count the files", 
 echo "$@" >> "${root}/log"
 [ ! -f "${root}/fail-show" ] || [ "$1" != show ] || { echo 'error: boom' >&2; exit 1; }
 [ ! -f "${root}/slow-show" ] || [ "$1" != show ] || sleep 8
+[ ! -f "${root}/brief-show" ] || [ "$1" != show ] || sleep 0.7
 # demo#zz99 does not exist.
 [ "$1 $2" = "show demo#zz99" ] && { echo 'error: issue demo#zz99 not found' >&2; exit 4; }
 [ "$1 $2 $4" = "meta set teammate" ] && printf '%s' "$5" > "${root}/teammate-\${3#demo#}"
@@ -1626,11 +1627,13 @@ test("a SubagentStop saves the child's exit within its budget when Kata is too s
     f.env.KATA_CODEX_DELEGATES = "off";
     expect(f.spawn("call-a", "other_ab12").status).toBe(0);
     expect(f.start("child-a", "/root/other_ab12").status).toBe(0);
+    // The stop's wait for the bind ends 2.5 s before the hook's budget; the hook must be back within the budget itself, not a fixed figure beside Codex's 8 s.
+    f.env.KATA_CODEX_HOOK_BUDGET_MS = String(BUDGET_MS);
     // Every `kata show` hangs: the bind's read of the plan parent never answers.
     writeFileSync(path.join(f.root, "slow-show"), "");
     const started = Date.now();
     expect(f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "alpha printed" })).status).toBe(0);
-    expect(Date.now() - started).toBeLessThan(7400);
+    expect(Date.now() - started).toBeLessThan(BUDGET_MS);
     rmSync(path.join(f.root, "slow-show"));
     const saved = f.state();
     // The exit and its report are saved.
@@ -1670,5 +1673,52 @@ test("a SubagentStop whose lead bind failed makes no second plan parent and post
     const calls = f.log().slice(before);
     expect(calls.filter(line => line.startsWith("create"))).toEqual([]);
     expect(calls.join("\n")).toMatch(/comment demo#par1[^]*alpha printed/);
+  } finally { f.close(); }
+});
+
+// A child's stop that finds Kata down leaves its report waiting; the lead's session then ends with no event after it.
+function waitingReport(name: string) {
+  const f = planFixture(name);
+  f.env.KATA_CODEX_DELEGATES = "off";
+  expect(f.spawn("call-a", "other_ab12").status).toBe(0);
+  expect(f.start("child-a", "/root/other_ab12").status).toBe(0);
+  writeFileSync(path.join(f.root, "fail-show"), "");
+  expect(f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "alpha printed" })).status).toBe(0);
+  rmSync(path.join(f.root, "fail-show"));
+  expect(f.log().join("\n")).not.toContain("alpha printed");
+  return f;
+}
+
+test("SessionEnd with a report waiting posts it within its budget when Kata answers slowly", { timeout: 30000 }, () => {
+  const f = waitingReport("end-owed");
+  try {
+    // Kata answers, but slower than the bind's old zero wait.
+    writeFileSync(path.join(f.root, "brief-show"), "");
+    expect(f.run(E.end()).status).toBe(0);
+    expect(f.log().join("\n")).toMatch(/comment demo#par1[^]*alpha printed/);
+  } finally { f.close(); }
+});
+
+// The end's own work queues behind the bind its start began, so a slow Kata holds SessionEnd to its deadline timer, which prints and exits within the budget: the end is bounded, not quick.
+test("SessionEnd with nothing waiting and a slow Kata still ends within its budget", { timeout: 30000 }, () => {
+  const f = planFixture("end-nothing-owed");
+  try {
+    writeFileSync(path.join(f.root, "slow-show"), "");
+    const started = Date.now();
+    expect(f.run(E.end()).status).toBe(0);
+    expect(Date.now() - started).toBeLessThan(LIMITS.fileHookCodexEndMs);
+  } finally { f.close(); }
+});
+
+test("a report that the whole SessionEnd bound could not post stays saved for the lead's next event", { timeout: 30000 }, () => {
+  const f = waitingReport("end-owed-down");
+  try {
+    writeFileSync(path.join(f.root, "fail-show"), "");
+    expect(f.run(E.end()).status).toBe(0);
+    rmSync(path.join(f.root, "fail-show"));
+    expect(f.log().join("\n")).not.toContain("alpha printed");
+    expect(f.state().delegates.find((record: any) => record.id === "child-a")).toMatchObject({ report: "alpha printed" });
+    f.run(E.prompt({ prompt: "Go on" }));
+    expect(f.log().join("\n")).toMatch(/comment demo#par1[^]*alpha printed/);
   } finally { f.close(); }
 });

@@ -5090,10 +5090,11 @@ function createSessionInbox(e) {
 var FINAL = new Set(["handed-back", "settled", "recorded"]);
 var isUntracked = (r) => r?.state === "untracked" || r?.state === "recorded";
 var resumable = (r) => !!(r.ref && r.binding || r.reportedOn || r.blockedOn);
+var unposted = (r) => r.state === "untracked" && !!r.exited && !r.reportedOn && !r.refused && !!(r.report || r.held);
 var savedForm = ({ text: _text, ...r }) => {
   const owesLine = !!r.unnamed && !r.unnamed.told || !!r.failure && !r.failure.told && !r.ranTool;
   if (!FINAL.has(r.state))
-    return r.binding || r.reportedOn || owesLine ? [r] : [];
+    return r.binding || r.reportedOn || owesLine || unposted(r) ? [r] : [];
   const { report: _report, restore: _restore, error: _error, ...ended } = r;
   return resumable(r) || owesLine ? [ended] : [];
 };
@@ -6771,7 +6772,7 @@ ${newer}` : cut(r.held);
     running: () => env.store.records().some((r) => !r.exited),
     cleanupPending: () => unfinished().some((r) => !!r.exited),
     pendingIds: () => unfinished().filter((r) => !!r.exited).map((r) => r.id),
-    owes: () => unfinished().some((r) => r.binding || r.reportedOn),
+    owes: () => unfinished().some((r) => r.binding || r.reportedOn || unposted(r)),
     reportsOnParent(id, report, failed) {
       const r = env.store.get(id);
       if (!r || FINAL.has(r.state) || r.refused || r.state !== "untracked" && refOf(r))
@@ -8968,6 +8969,10 @@ function createNativeMirror(e) {
 var newState = (workspace) => ({
   bound: false,
   planRead: false,
+  restored: false,
+  held: undefined,
+  settled: false,
+  pending: undefined,
   boundAgent: undefined,
   sessionTeammate: undefined,
   assignedRef: undefined,
@@ -10345,6 +10350,9 @@ function buildCore(host, given, newSession, signals, ledger, leadCore) {
       async recordParent(job) {
         if (state.plan.local || !currentCtx || !main(currentCtx))
           return;
+        await parentReady(job, currentCtx);
+        if (!state.settled)
+          return unsettledParent(job, currentCtx);
         if (!state.plan.parent)
           await ensureParent(job, { delegated: true, claimed: true }, currentCtx);
         return state.plan.parent && !state.plan.local ? { parent: state.plan.parent, workspace: state.plan.workspace } : undefined;
@@ -10362,7 +10370,7 @@ function buildCore(host, given, newSession, signals, ledger, leadCore) {
   const snapshotNow = (records = delegates.saved()) => encodeSnapshot({
     sessionId: currentId ?? "",
     ownSessions: state.ownSessions,
-    plan: state.plan,
+    plan: state.held && !state.settled && !state.plan.local ? state.held : state.plan,
     named: state.named,
     deletedParent: state.deletedParent,
     planned: mem.planned,
@@ -10396,6 +10404,8 @@ function buildCore(host, given, newSession, signals, ledger, leadCore) {
       host.appendEntry(finishedEntry(namespace, id), encodeFinished(currentId, id));
       state.finished.delete(id);
     }
+    if (!state.restored)
+      return false;
     const data = snapshotNow(records);
     const encoded = JSON.stringify(data);
     if (encoded === state.lastSnapshot)
@@ -10641,6 +10651,8 @@ ${task.content}` : task.ref || task.content;
     state.deletedParent = parent;
   }
   function restartPlan(tasks = [], local = false) {
+    if (state.held && !state.settled)
+      releaseStep();
     state.plan = { tasks, ...local ? { local: true } : {}, workspace: state.plan.workspace };
   }
   function deletionNotice(started = false) {
@@ -10825,6 +10837,48 @@ ${task.content}` : task.ref || task.content;
       return automaticParentOf(job, id, ctx.cwd);
   }
   const forkSource = (ctx) => forkSourceOf(ctx.sessionManager?.getHeader?.()?.parentSession);
+  let retrying = false;
+  async function retryKata(job, ctx) {
+    const pending = state.pending;
+    if (!pending || retrying || currentId !== sessionIdOf(ctx))
+      return false;
+    retrying = true;
+    try {
+      if (!await probe(job, ctx.cwd) || state.pending !== pending)
+        return false;
+      await pending.run(job);
+    } catch (error) {
+      debug(error);
+      if (isUnusable(error)) {
+        wentDown(error);
+        if (state.held)
+          state.plan = { ...state.held, tasks: withNamed(state.held.tasks) };
+      } else {
+        state.pending = undefined;
+        state.bound = false;
+        state.restored = false;
+        return true;
+      }
+    } finally {
+      retrying = false;
+    }
+    return false;
+  }
+  async function parentReady(job, ctx) {
+    if (await retryKata(job, ctx) && main(ctx))
+      await enter(job, ctx, { replay: false }).catch(debug);
+  }
+  async function unsettledParent(job, ctx) {
+    if (!state.restored)
+      return;
+    if (explicitParent(parentSources(ctx, state.requestedRef)) || state.held && !state.held.auto)
+      return;
+    const found = await probedSession(job, ctx).catch((error) => {
+      debug(error);
+      return;
+    });
+    return found && found !== "down" && (!state.held || state.held.parent === found.parent) ? { parent: found.parent, workspace: found.workspace } : undefined;
+  }
   async function bind(job, ctx, { replay = true, initRef, live } = {}) {
     let assigned;
     if (!main(ctx)) {
@@ -10891,60 +10945,104 @@ ${task.content}` : task.ref || task.content;
       stored = stored && { ...stored, sessionId: parentOwner };
     if (state.plan.local && !requested)
       stored = undefined;
-    const choice = await decidePlanParent({ ...sources, stored, session: () => probedSession(job, ctx, state.plan.local) });
-    if (choice.provenance === "down") {
-      await drain(job);
-      state.bound = true;
-      refresh(ctx);
-      return;
-    }
-    const savedChoice = choice.saved;
-    if (choice.parent) {
-      const workspace = choice.workspace;
-      const shown = await kata.pin(job, choice.parent, workspace).then(async (qualified) => ({ qualified, issue: (await kata.show(job, qualified, workspace)).issue })).catch((error) => orForgotten(error, choice.parent, !isExplicitParent(choice) && savedChoice?.auto === true));
-      if (shown) {
-        const { qualified, issue } = shown;
-        const owner = savedChoice?.auto && typeof savedChoice.sessionId === "string" && savedChoice.sessionId !== id ? savedChoice.sessionId : id;
-        const auto = !isExplicitParent(choice) && isAutomaticParent(namespace, issue, owner, savedChoice?.auto);
-        const leftClosed = priorEnded === qualified, inProcessFork = !!source && previous !== undefined;
-        if (auto && issue.status === "closed" && (inProcessFork ? leftClosed : isNew || leftClosed)) {
-          mem.endedParent = qualified;
-          if (isNew && !inProcessFork)
-            mem.planned = false;
-          settlement.dropAutoParent(qualified);
-          if (parentOwner && await probe(job, ctx.cwd)) {
-            const owners = [...new Set([id, parentOwner].filter((x) => !!x))];
-            let own;
-            for (const who of owners) {
-              own ??= await automaticParentOf(job, who, ctx.cwd);
-              if (!isNew || inProcessFork)
-                own ??= await closedParentOf(job, who, ctx.cwd, Date.parse(issue.created_at));
-            }
-            if (own) {
-              setParent(own);
-              await load(job, own.workspace);
-            }
-          }
-          markPlanRead();
-        } else {
-          setParent({ parent: qualified, workspace, sessionId: owner, auto, label: savedChoice?.label });
-          if (isExplicitParent(choice))
-            await dropExpiry(job, qualified, workspace, issue).catch(logFailure("Kata claim expiry not dropped"));
-          await load(job, workspace);
-        }
+    state.held = stored && !state.plan.local ? { ...stored, tasks: saved.parent?.parent === stored.parent ? saved.parent.tasks : [] } : undefined;
+    state.restored = true;
+    const kataStep = { run: step };
+    async function step(job) {
+      stepping = true;
+      try {
+        await stepBody(job);
+      } finally {
+        stepping = false;
       }
     }
-    if (replay)
-      await drain(job);
-    state.bound = true;
-    state.planRead = true;
-    refresh(ctx);
-    if (isNew && main(ctx) && options.parkedSweep && id) {
-      const sweep = sweepParked(parkedDeps, id).catch(debug).finally(() => {
-        sweeping.delete(sweep);
-      });
-      sweeping.add(sweep);
+    async function stepBody(job) {
+      const retrying = state.pending === kataStep;
+      if (retrying)
+        state.plan = { tasks: withNamed([]), workspace: state.plan.workspace };
+      const choice = await decidePlanParent({ ...sources, stored, session: () => probedSession(job, ctx, state.plan.local) });
+      if (choice.provenance === "down") {
+        state.held = undefined;
+        state.settled = true;
+        await drain(job);
+        state.bound = true;
+        refresh(ctx);
+        return;
+      }
+      const savedChoice = choice.saved;
+      if (choice.parent) {
+        const workspace = choice.workspace;
+        let refused;
+        const shown = await kata.pin(job, choice.parent, workspace).then(async (qualified) => ({ qualified, issue: (await kata.show(job, qualified, workspace)).issue })).catch((error) => {
+          try {
+            orForgotten(error, choice.parent, !isExplicitParent(choice) && savedChoice?.auto === true);
+          } catch (thrown) {
+            if (!isUnusable(thrown))
+              throw thrown;
+            refused = { error: thrown };
+          }
+        });
+        if (refused) {
+          const kept = state.held?.parent === choice.parent ? state.held.tasks : [];
+          const held = { parent: choice.parent, workspace, sessionId: savedChoice?.auto && typeof savedChoice.sessionId === "string" ? savedChoice.sessionId : id, auto: !isExplicitParent(choice) && savedChoice?.auto === true, label: savedChoice?.label, tasks: kept };
+          state.held = held;
+          state.plan = { ...held, tasks: withNamed(kept) };
+          wentDown(refused.error);
+          if (replay && !retrying)
+            await drain(job);
+          state.pending = kataStep;
+          state.bound = true;
+          refresh(ctx);
+          return;
+        }
+        if (shown) {
+          const { qualified, issue } = shown;
+          const owner = savedChoice?.auto && typeof savedChoice.sessionId === "string" && savedChoice.sessionId !== id ? savedChoice.sessionId : id;
+          const auto = !isExplicitParent(choice) && isAutomaticParent(namespace, issue, owner, savedChoice?.auto);
+          const leftClosed = priorEnded === qualified, inProcessFork = !!source && previous !== undefined;
+          if (auto && issue.status === "closed" && (inProcessFork ? leftClosed : isNew || leftClosed)) {
+            mem.endedParent = qualified;
+            if (isNew && !inProcessFork)
+              mem.planned = false;
+            settlement.dropAutoParent(qualified);
+            if (parentOwner && await probe(job, ctx.cwd)) {
+              const owners = [...new Set([id, parentOwner].filter((x) => !!x))];
+              let own;
+              for (const who of owners) {
+                own ??= await automaticParentOf(job, who, ctx.cwd);
+                if (!isNew || inProcessFork)
+                  own ??= await closedParentOf(job, who, ctx.cwd, Date.parse(issue.created_at));
+              }
+              if (own) {
+                setParent(own);
+                await load(job, own.workspace);
+              }
+            }
+            markPlanRead();
+          } else {
+            setParent({ parent: qualified, workspace, sessionId: owner, auto, label: savedChoice?.label });
+            if (isExplicitParent(choice))
+              await dropExpiry(job, qualified, workspace, issue).catch(logFailure("Kata claim expiry not dropped"));
+            await load(job, workspace);
+          }
+        }
+      }
+      state.held = undefined;
+      state.pending = undefined;
+      state.settled = true;
+      if (replay && !draining)
+        await drain(job);
+      state.bound = true;
+      state.planRead = true;
+      refresh(ctx);
+      if (isNew && main(ctx) && options.parkedSweep && id) {
+        const sweep = sweepParked(parkedDeps, id).catch(debug).finally(() => {
+          sweeping.delete(sweep);
+        });
+        sweeping.add(sweep);
+      }
     }
+    await step(job);
   }
   const sweeping = new Set;
   const parkedDeps = {
@@ -10973,7 +11071,17 @@ ${task.content}` : task.ref || task.content;
     }
     tellLead(key, task.ticket && mem.ticketClosed.get(task.ticket) !== true ? mergedTicketOpenLine(url, named, task.ticket) : mergedClosedLine(url, named));
   }
+  let stepping = false;
+  function releaseStep() {
+    if (stepping)
+      return;
+    state.pending = undefined;
+    state.held = undefined;
+    state.settled = true;
+  }
   function setParent(binding) {
+    if (state.held && !state.settled && state.held.parent !== binding.parent)
+      releaseStep();
     labelLead(binding.parent);
     state.scope = "bound";
     markPlanRead();
@@ -11859,7 +11967,17 @@ ${task.content}` : task.ref || task.content;
   async function drain(job) {
     return sweep(job, options.closeParent !== "shutdown");
   }
+  let draining = false;
   async function sweep(job, closeParents, ending = false) {
+    const outer = draining;
+    draining = true;
+    try {
+      await sweepOnce(job, closeParents, ending);
+    } finally {
+      draining = outer;
+    }
+  }
+  async function sweepOnce(job, closeParents, ending) {
     if (state.plan.parent && state.plan.auto && settlement.hasPlanCloses(state.plan.parent))
       await load(job, state.plan.workspace).catch(debug);
     await delegates.settle(job);
@@ -11967,6 +12085,8 @@ ${task.content}` : task.ref || task.content;
   }
   const enter = (job, ctx, opts = {}) => options.entersEarly && main(ctx) && currentId !== sessionIdOf(ctx) ? enterSession(job, ctx, {}, opts) : bind(job, ctx, opts);
   async function enterPlan(job, ctx, opts = {}) {
+    if (state.bound && currentId === sessionIdOf(ctx))
+      await retryKata(job, ctx);
     if (!state.bound || currentId !== sessionIdOf(ctx))
       await enter(job, ctx, opts);
     currentCtx = ctx;
@@ -12676,7 +12796,7 @@ ${planText}` : planText;
     await adopt(job, ref, ctx, workspace);
     return await startParentAttention(job) === "started";
   };
-  const lead = () => ({ parent: state.plan.parent, workspace: state.plan.workspace, label: state.plan.label });
+  const lead = () => ({ parent: state.plan.parent, workspace: state.plan.workspace, label: state.plan.label, settled: state.settled });
   const see = (ctx) => {
     if (main(ctx) || !currentCtx || !main(currentCtx))
       currentCtx = ctx;
@@ -12733,6 +12853,8 @@ ${planText}` : planText;
     await bounded((async () => {
       await serial(async (job) => {
         await attention.release()(job);
+        if (main(ctx))
+          await parentReady(job, ctx);
         const ends = main(ctx) && reason.kind === "end";
         let ending;
         if (ends)
@@ -12947,6 +13069,8 @@ ${planText}` : planText;
       },
       async end(ctx, { resumable = true } = {}) {
         await shutdown(ctx);
+        if (resumable && main(ctx) && currentId !== undefined && !state.restored)
+          return true;
         return resumable ? holdsWork(snapshotNow(), owing()) : owing();
       },
       shutdown,
@@ -12992,7 +13116,11 @@ ${planText}` : planText;
         see(ctx);
         if (call.startsChild && main(ctx))
           await serial(async (job) => {
-            await ensureParent(job, { delegated: true, claimed: true }, ctx);
+            if (currentId === undefined)
+              await enter(job, ctx);
+            await parentReady(job, ctx);
+            if (state.settled)
+              await ensureParent(job, { delegated: true, claimed: true }, ctx);
           });
         return lead();
       },
@@ -13411,6 +13539,7 @@ function fileStore(dir) {
     fileOf,
     lockOf,
     acquire,
+    reapLock: (id) => reap(lockOf(id)),
     async locked(id, waitMs, run) {
       const lock = await acquire(id, waitMs);
       try {
@@ -13984,7 +14113,7 @@ ${JSON.stringify(changed)}`);
       host: { detached: (file, args, options) => spawnDetached(file, args, options, debug) },
       options: { pluginVersion: PLUGIN_VERSION, mirror: true, wording: WORDING, closeParent: "shutdown" }
     });
-    Object.assign(root, { files, core: files.root, started: new Set });
+    Object.assign(root, { files, core: files.root, started: new Set, stopBound: false });
   }
   const ctxOf = (root, cwd, child) => root.files.contextOf({ cwd, id: child ?? root.id, ...child ? { delegate: child } : {} });
   const hooksRead = (init.hookCwd ? findKataToml(nodePlatform, init.hookCwd).then((found) => !!found, () => false) : Promise.resolve(false)).then((inWorkspace) => ({ contract: init.kataHooks.contract && inWorkspace, attention: init.kataHooks.attention && (inWorkspace || /#/.test(process.env.KATA_REF ?? "")) }));
@@ -13999,20 +14128,24 @@ ${JSON.stringify(changed)}`);
     }
     return { ctx, core };
   }
-  function queued(root, fn, resume = false) {
+  function queued(root, fn, resume = false, late = false) {
     const run = async () => {
       try {
+        let carried = false;
         if (root.saved.ended) {
-          if (!resume) {
+          if (!resume && !late) {
             if (!root.stored)
               save(root);
             return null;
           }
           build(root);
-          root.saved.ended = false;
+          if (resume)
+            root.saved.ended = false;
+          else
+            carried = true;
         }
         try {
-          return await fn();
+          return await fn(carried);
         } finally {
           await root.files.log.flush();
           save(root);
@@ -14227,6 +14360,8 @@ ${JSON.stringify(changed)}`);
   async function shutdown(root, cwd) {
     if (root.saved.ended)
       return;
+    if (root.core.delegates.cleanupPending())
+      await bindLead(root, cwd);
     await root.core.session.shutdown(ctxOf(root, cwd), { kind: "end" });
     root.core.session.halt();
     root.saved.ended = true;
@@ -14252,12 +14387,22 @@ ${JSON.stringify(changed)}`);
       await root.core.delegates.start({ id, sessionId: str2(data.child_session_id), leadSessionId: root.id, text: spawn?.texts[index] ?? str2(data.child_goal), index, ...spawn ? { call: spawn.call } : { untracked: true } });
     });
   }
+  async function bindLead(root, cwd) {
+    if (root.started.has(root.id) || root.stopBound)
+      return;
+    root.hooks = await hooksRead;
+    init.onStopBind?.();
+    const core = root.core;
+    const lead = await core.session.start(ctxOf(root, cwd), { wait: LIMITS.fileStartWaitHermesMs, attention: attentionOf(root, cwd) }).catch(debug);
+    if (lead?.settled && root.core === core)
+      root.stopBound = true;
+  }
   function childStop(data, extra) {
     const route = routes[str2(data.child_session_id)];
-    if (!route?.child || ended(route.root) || off(route, extra))
+    if (!route?.child || off(route, extra))
       return Promise.resolve();
     const root = rootOf(route.root, extra), id = route.child;
-    return queued(root, async () => {
+    return queued(root, async (carried) => {
       if (!root.files.records.has(id))
         return;
       const summary = str2(data.child_summary);
@@ -14265,11 +14410,13 @@ ${JSON.stringify(changed)}`);
       const exit = status === "completed" ? { outcome: "completed", report: summary } : status === "interrupted" ? { outcome: "aborted", report: summary } : { outcome: "failed", report: summary, reason: `the child ended with status ${status}` };
       const binds = root.core.delegates.reportsOnParent(id, summary, exit.outcome === "failed");
       await root.core.delegates.exit(id, exit);
-      if (binds && !root.started.has(root.id)) {
-        root.hooks = await hooksRead;
-        await root.core.session.start(ctxOf(root, extra.cwd), { wait: LIMITS.fileStartWaitHermesMs, attention: attentionOf(root, extra.cwd) }).catch(debug);
+      if (binds)
+        await bindLead(root, extra.cwd);
+      if (carried) {
+        await root.core.session.shutdown(ctxOf(root, extra.cwd), { kind: "end" });
+        root.core.session.halt();
       }
-    });
+    }, false, true);
   }
   async function command(data, extra) {
     const route = routeOf(data.session_id);

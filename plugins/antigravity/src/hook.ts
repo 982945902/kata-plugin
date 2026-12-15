@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { hostSettings } from "../core/settings";
 import { LIMITS } from "../core/limits";
 import type { KataCore } from "../core/core-api";
@@ -11,6 +11,7 @@ import { PLAN_CLEARED } from "../core/session-ledger";
 import type { HostContext } from "../core/host-types";
 import type { GuardCall } from "../core/ref-guard";
 import type { NativePhase, NativeStatus } from "../core/native-mirror";
+import { execKata, spawnDetached } from "../core/node-host";
 import { WORDING } from "./host-wording";
 
 // Antigravity (agy) runs this file once per hook event, as its own process: it loads the root conversation's saved state, runs the core, and saves again.
@@ -116,6 +117,14 @@ const str = (value: unknown): string | undefined => typeof value === "string" ? 
 // when the last event ran, and when Kata's contract hook status was last read conclusively (cleared after `RESUME_GAP_MS`) and last tried.
 type State = FileState & { mirrored?: NativePhase[]; turnEnded?: true; seen?: number; hookRead?: number; hookTried?: number };
 
+// A child's Stop that gave up waiting for the lead's bind leaves a detached drain, which binds the lead and posts the report within this long.
+const DRAIN_MS = 30_000;
+// One attempt of the drain holds the session lock for at most this long (its bind wait, then the work it queued), well under a lead event's `LOCK_WAIT_MS`, and the lock is free for `DRAIN_PAUSE_MS` before the next.
+const DRAIN_HOLD_MS = 10_000;
+const DRAIN_PAUSE_MS = 500;
+// The drain takes a free session lock only after it has seen it free this long: a lead event polls every 25 ms, so one that waits has taken it by then.
+const DRAIN_YIELD_MS = 75;
+
 // A child waits this long for the lead's PostToolUse to bind it.
 const SPAWN_TTL = 3_000;
 
@@ -137,10 +146,12 @@ function decided(state: State, event: HookEvent, child?: string): State {
 }
 
 // Who answers the event: the work or the budget's timer; the first to set it wins. `now` is the event's clock; `spawnPending` is told each time a child's wait finds the lead's spawn still unbound.
-type Claim = { who?: "work" | "late"; now: () => number; spawnPending?: () => void };
-export type HandleOptions = { budgetMs?: number; now?: () => number; spawnPending?: () => void };
+// `startWait`: how long the event waits for the session's bind (null: no bind); `drain`: set by a child's Stop that left a report waiting, which the hook then hands to a detached drain.
+type Claim = { who?: "work" | "late"; now: () => number; spawnPending?: () => void; startWait?: (root: KataCore) => number | null; lockWaitMs?: number; locked?: true; drain?: { rootId: string; cwd: string } };
+// `spawnDrain`: starts the detached drain (a process of this hook's own); tests replace it.
+export type HandleOptions = { budgetMs?: number; now?: () => number; spawnPending?: () => void; spawnDrain?: (rootId: string, cwd: string) => void };
 
-type Run = { core: KataCore; root: KataCore; ctx: HostContext; state: State; files: FileCore; rootId: string; child?: string };
+type Run = { core: KataCore; root: KataCore; ctx: HostContext; state: State; files: FileCore; rootId: string; claim: Claim; child?: string };
 
 // Waits, outside the lock, for the lead's PostToolUse to bind this child: through its root's state, or every root's pending spawns when its events name no root.
 async function awaitSpawn(event: HookEvent, id: string, { now, spawnPending }: Claim): Promise<void> {
@@ -159,10 +170,14 @@ async function withCore<T>(event: HookEvent, deadline: number, claim: Claim, fn:
 	const id = String(event.conversationId || rootOf(event));
 	await awaitSpawn(event, id, claim);
 	const rootId = rootOf(event), child = id !== rootId ? id : undefined;
-	return store().locked(rootId, LOCK_WAIT_MS, async lock => {
+	return store().locked(rootId, claim.lockWaitMs ?? LOCK_WAIT_MS, async lock => {
+		claim.locked = true;
 		const state = decided(await load(rootId), event, child);
+		// Once the lock is let go, what the core still has running (a bind that outran its wait, a queued drain) starts no new Kata call: the next attempt or a lead event holds it then, and what this core did would be neither saved nor ordered with theirs. A `kata` process already started is not stopped and may finish after the next holder took the lock.
+		let released = false;
 		const file = fileCore({
 			state,
+			host: { exec: (...args) => released ? Promise.reject(new Error("the session lock was released")) : execKata(...args) },
 			save: async entries => { state.entries = entries; },
 			settings,
 			options: { mirror: true, wording: WORDING },
@@ -171,17 +186,19 @@ async function withCore<T>(event: HookEvent, deadline: number, claim: Claim, fn:
 		const { root } = file;
 		const ctx = file.contextOf({ cwd: cwdOf(event), id, ...(child ? { delegate: child } : {}) });
 		const core = child ? root.delegate(child) : root;
-		await core.session.start(ctx, { wait: LIMITS.fileStartWaitAntigravityMs }).catch(file.debug);
-		// The startup check runs at the lead's first event and the first after an idle gap (agy sends no SessionStart for a resume); an unreadable hook status is retried later.
+		const wait = claim.startWait ? claim.startWait(core) : LIMITS.fileStartWaitAntigravityMs;
+		if (wait !== null) await core.session.start(ctx, { wait }).catch(file.debug);
+		// The startup check runs at the lead's first event and the first after an idle gap (agy sends no SessionStart for a resume); an unreadable hook status is retried later. A drain is no event of the lead's.
 		const now = claim.now();
-		if (state.seen !== undefined && now - state.seen > RESUME_GAP_MS) state.hookRead = state.hookTried = undefined;
-		state.seen = now;
-		if (!child && state.hookRead === undefined && (state.hookTried === undefined || now - state.hookTried > HOOK_RETRY_MS)) {
+		const drain = !!claim.startWait;
+		if (!drain && state.seen !== undefined && now - state.seen > RESUME_GAP_MS) state.hookRead = state.hookTried = undefined;
+		if (!drain) state.seen = now;
+		if (!drain && !child && state.hookRead === undefined && (state.hookTried === undefined || now - state.hookTried > HOOK_RETRY_MS)) {
 			state.hookTried = now;
 			const [hook] = await Promise.all([root.session.agentHook(ctx, NAMESPACE).catch(file.debug), root.session.startupNotice(ctx, { hook: NAMESPACE }).catch(file.debug)]);
 			if (hook && hook.kind !== "unknown") state.hookRead = now;
 		}
-		try { return await fn({ core, root, ctx, state, files: file, rootId, child }); }
+		try { return await fn({ core, root, ctx, state, files: file, rootId, claim, child }); }
 		finally {
 			// Claimed before any await: past the budget the answer is already agy's, and what this event did is not saved.
 			const lost = claim.who === "late";
@@ -192,6 +209,8 @@ async function withCore<T>(event: HookEvent, deadline: number, claim: Claim, fn:
 				await file.log.flush();
 				await lock.save(() => file.capture());
 			}
+			released = true;
+			root.session.halt();
 		}
 	});
 }
@@ -280,14 +299,18 @@ async function preInvocation({ core, root, ctx, files, state, child }: Run, even
 	return message ? { injectSteps: [{ systemMessage: { systemMessage: message } }] } : {};
 }
 
-async function onStop({ core, root, ctx, state, files, rootId, child }: Run, event: HookEvent): Promise<HookResult> {
+async function onStop({ core, root, ctx, state, files, rootId, claim, child }: Run, event: HookEvent): Promise<HookResult> {
 	if (child) {
 		// A child idle with its own subagents still running (`fullyIdle: false`) has not ended.
 		if (event.fullyIdle !== false) {
 			// This process's root core has seen no context of the lead's, so an untracked child's report that needs the plan parent finds none: its exit is recorded first, as on a stop that finds no parent (the report waits), and then the lead's session binds, whose drain posts the report once the plan is read. A bind that fails or runs out of the wait leaves the report waiting for the lead's next event, and no settle is applied after it.
 			const binds = root.delegates.reportsOnParent(child);
 			await root.delegates.apply({ type: "exited", id: child, outcome: "ended" });
-			if (binds) await root.session.start(files.contextOf({ cwd: cwdOf(event), id: rootId }), { wait: LIMITS.fileStartWaitAntigravityMs }).catch(files.debug);
+			if (binds) {
+				await root.session.start(files.contextOf({ cwd: cwdOf(event), id: rootId }), { wait: LIMITS.fileStartWaitAntigravityMs }).catch(files.debug);
+				// The lead may have no event after this one (agy sends none at its end): a detached drain binds it and posts the report.
+				if (root.delegates.cleanupPending()) claim.drain = { rootId, cwd: cwdOf(event) };
+			}
 		}
 		return {};
 	}
@@ -317,17 +340,65 @@ const dispatch = (event: HookEvent, deadline: number, claim: Claim): Promise<Hoo
 	}
 };
 
-export async function handle(event: HookEvent, { budgetMs = HOOK_BUDGET_MS, now = Date.now, spawnPending }: HandleOptions = {}): Promise<HookResult> {
+// Binds the lead's session and posts the reports its untracked children left waiting, then ends; the lead's own events take the session lock between its steps.
+// Bounded by `DRAIN_MS` whatever Kata does; it starts no bind when nothing is owed. Each hold of the lock is one attempt of at most `DRAIN_HOLD_MS`, released before the next, so a lead event
+// waiting `LOCK_WAIT_MS` always gets its turn; a bind that ran its whole wait is tried again in the next attempt, one that failed sooner is left for the lead's next event.
+// Drains of one session run one after the other (a later one waits on the lock `drain-<root>`): two of them waiting on the session lock would hand it to each other with no pause, and a lead event polling for it could lose every round.
+// A drain's one deadline starts when it is called; it covers its wait for that lock and its attempts (no wait of the drain outlasts it), and the detached process's exit is set from the same start. Each attempt, the first of a drain included, follows a pause with the session lock free.
+// The drain never competes with an event for the session lock: each pause it looks for the lock free, sees it still free `DRAIN_YIELD_MS` later (an event polling for it has taken it by then) and tries once, with no wait.
+export async function drain(rootId: string, cwd: string, { now = Date.now }: { now?: () => number } = {}): Promise<void> {
+	const deadline = now() + DRAIN_MS;
+	const turn = await store().acquire(`drain-${rootId}`, Math.max(0, deadline - now())).catch(() => undefined);
+	if (!turn) return;
+	try { await drainAttempts(rootId, cwd, now, deadline); } finally { await turn.release(); }
+}
+
+async function drainAttempts(rootId: string, cwd: string, now: () => number, deadline: number): Promise<void> {
+	for (;;) {
+		// The previous holder of the session lock (the drain before this one, or this drain's last attempt) let it go just before: a lead event polling for it gets the pause to take it.
+		await new Promise(resolve => setTimeout(resolve, DRAIN_PAUSE_MS));
+		if (deadline - now() < 4_000) return;
+		const lock = store().lockOf(rootId);
+		// A lock its dead owner left (a hook that answered late and exited, or was killed) is cleared here: nothing else would, and every look would find it held.
+		await store().reapLock(rootId).catch(() => undefined);
+		if (existsSync(lock)) continue;
+		await new Promise(resolve => setTimeout(resolve, DRAIN_YIELD_MS));
+		if (existsSync(lock)) continue;
+		const began = now(), until = Math.min(deadline, began + DRAIN_HOLD_MS);
+		const bind: { wait: number | null } = { wait: null };
+		const claim: Claim = { now, lockWaitMs: 0, startWait: root => bind.wait = root.delegates.cleanupPending() ? Math.max(0, until - claim.now() - 2_000) : null };
+		await withCore({ hookEventName: "Drain", conversationId: rootId, rootConversationId: rootId, cwd }, until, claim, async () => undefined).catch(() => undefined);
+		// A lock taken meanwhile: another try in a pause.
+		if (!claim.locked) continue;
+		// Another attempt only for a bind that ran out its wait, with time for one.
+		if (bind.wait === null || now() - began < bind.wait) return;
+	}
+}
+
+export async function handle(event: HookEvent, { budgetMs = HOOK_BUDGET_MS, now = Date.now, spawnPending, spawnDrain = detachedDrain }: HandleOptions = {}): Promise<HookResult> {
 	const claim: Claim = { now, spawnPending };
 	const work = dispatch(event, now() + budgetMs, claim);
 	work.catch(() => undefined);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const late = new Promise<HookResult>(resolve => { timer = setTimeout(() => { if (!claim.who) { claim.who = "late"; resolve(event.hookEventName === "PreToolUse" ? ASK : {}); } }, budgetMs); });
-	try { return await Promise.race([work, late]); } finally { clearTimeout(timer); }
+	try {
+		const result = await Promise.race([work, late]);
+		// Past the lock, so the drain finds what this event saved.
+		if (claim.drain && claim.who === "work") spawnDrain(claim.drain.rootId, claim.drain.cwd);
+		return result;
+	} finally { clearTimeout(timer); }
+}
+
+function detachedDrain(rootId: string, cwd: string): void {
+	spawnDetached(process.execPath, [fileURLToPath(import.meta.url), "--drain", rootId], { cwd });
 }
 
 const realPath = (value: string) => { try { return realpathSync(value); } catch { return path.resolve(value); } };
-if (process.argv[1] && realPath(fileURLToPath(import.meta.url)) === realPath(process.argv[1])) {
+if (process.argv[1] && realPath(fileURLToPath(import.meta.url)) === realPath(process.argv[1]) && process.argv[2] === "--drain") {
+	// The detached drain's own stop, in case Kata or the lock holds it past its deadline (`drain` sets that from this same start).
+	setTimeout(() => process.exit(0), DRAIN_MS + 2_000);
+	void drain(process.argv[3], process.cwd()).finally(() => process.exit(0));
+} else if (process.argv[1] && realPath(fileURLToPath(import.meta.url)) === realPath(process.argv[1])) {
 	let input = "";
 	process.stdin.setEncoding("utf8");
 	process.stdin.on("data", chunk => input += chunk);

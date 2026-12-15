@@ -8,6 +8,7 @@ All notable changes to `@dangerboi/kata-omp` are listed here. The format follows
 
 #### Delegates
 
+- A subagent that ran untracked and exited with its report not yet posted (the lead had no plan parent at that moment) is now saved with the lead, so a resumed session posts the report instead of losing it.
 - A finished async job now ends only subagents of the session whose task call started it (told apart by job id and start time), so it no longer ends an older session's subagent of the same name. Jobs not tied to a task call (wakes, revivals, workpool, agent runs, or from before a restart) end subagents as before.
 - A settled job row that stays listed ends a restored idle teammate once, not again on every later sync after the teammate went idle.
 - Resuming an old session no longer ends its still-running subagents as aborted because of the jobs omp cancelled when you left it: a cancelled job that started before the session became live again is skipped, while one that started after it and was cancelled still ends the delegate.
@@ -19,6 +20,10 @@ All notable changes to `@dangerboi/kata-omp` are listed here. The format follows
 - While a `/new` or resume waits for the leaving session's audit, a subagent's own session no longer ends a delegate of the leaving session by the job omp cancelled at the switch. The old session is live again from a cancelled or rejected switch's next turn, and for a second switch attempt or a quit.
 - A `/new` or resume that another extension cancels, or that omp rejects, no longer leaves the session marked as being left: its Kata entries stop copying and scanning the session branch each time from the next turn on (an entry written before it, such as a background delegate finishing while idle, still copies it).
 - Two subagents without a session file that share an id no longer stay unfinished until shutdown: their exits, or ended async jobs, are held until as many have come as subagents are running with that id, then all end (`ended` if the outcomes differ). A held exit is dropped when one of them revives or ends another way.
+
+#### Session
+
+- A session whose bind fails no longer saves an empty plan over its saved one: an unreachable Kata leaves the lead on its saved parent and tasks with only the Kata step retried, and a subagent's report waits for the lead's bind instead of making a second plan parent.
 
 ## [6.1.0] - 2026-12-15
 
