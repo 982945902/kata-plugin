@@ -57,6 +57,11 @@ export interface ToolAdvice {
 	// The stop-time reminder's two instruction lines.
 	reminderNext: string;
 	reminderStop: string;
+	// A host whose list marks a step done with the issue left open: what a regular step may do once its PR awaits review or merge.
+	// The close-first refusal says it, and the stop reminder says it on a step that has a PR URL but is not waiting yet.
+	prException?(ref: string): string;
+	// The reminder's hint on a regular step that has a PR URL but is not completed yet.
+	prUrlSaved?: string;
 	// What the reminder calls the open items, as in "Open Kata <tasks> under <parent>".
 	tasks: string;
 	// What a failed close or comment waits for, as in "retries it on the next <call>".
@@ -366,6 +371,8 @@ interface ListWords {
 	// How the agent leaves an item and its issue open while the PR is unmerged, and what more a lead is told of the PR.
 	hold: string;
 	holdNote?(lead: boolean): string;
+	// What follows "refused while the item is open in Kata" in the close rule: the exception to it.
+	closeNote?(lead: boolean): string;
 	// How an item is dropped: the command that closes its issue as wontfix, and what happens to the item.
 	drop: string;
 	// A clause the host adds after "A subagent closes the item you delegated to it".
@@ -389,7 +396,7 @@ export function listRules(w: ListWords, lead: boolean): string {
 		: `works the same for the ticket you were assigned: its last open item needs the ticket closed first. For another ticket, mark the item ${w.done} once its work is done here; that does not close the ticket: leave closing it to the lead, and say so in your report.`);
 	return [
 		w.intro?.(lead) ?? `Your ${w.list} is mirrored into Kata: each ${w.item} is a Kata issue under one parent issue.`,
-		`- Close before ${w.done}: run ${closeCommand("<ref>")}, then ${w.tick} (refused while the ${w.item} is open in Kata).${delegate ? ` A subagent closes the ${w.item} you delegated to it${w.delegateNote ?? ""}.` : ""} An item for a ticket starts with \`<project>#<id>: <action>\` (a bare id is plain text) and ${ticket}`,
+		`- Close before ${w.done}: run ${closeCommand("<ref>")}, then ${w.tick} (refused while the ${w.item} is open in Kata${w.closeNote?.(lead) ?? ""}).${delegate ? ` A subagent closes the ${w.item} you delegated to it${w.delegateNote ?? ""}.` : ""} An item for a ticket starts with \`<project>#<id>: <action>\` (a bare id is plain text) and ${ticket}`,
 		`- ${RULES.openPr(w.hold)}${w.holdNote?.(lead) ?? ""}`,
 		`- ${w.drop}`,
 		`- ${RULES.contract(`a ${w.item}`, "The plugin creates and claims the issues of your list", "`kata create` or `kata claim`", false)}`,
@@ -416,12 +423,21 @@ const whyDropped = (change: Change) => change.message || change.reason || "no lo
 export const leftPlan = (verb: "Dropped" | "Removed", task: Task, change: Change) => `${verb} from the todo plan: "${task.content}". Reason: ${whyDropped(change)}. The ticket stays open.`;
 export const delegatedMessage = (kind: "task" | "ticket", ref: string, wording: ToolWording) => `Kata ${kind} ${ref} is delegated. Its subagent must manage and close it. ${wording.refresh}`;
 
-export function phasesOf(tasks: Task[]): { name: string; tasks: Task[] }[] {
+// `order`: a host's own list, by content. Within a phase the tasks it lists take the places the phase gives its listed tasks, in the list's order; the others keep their places.
+export function phasesOf(tasks: Task[], order: readonly string[] = []): { name: string; tasks: Task[] }[] {
 	const phases: { name: string; tasks: Task[] }[] = [];
 	for (const task of tasks) {
 		let phase = phases.find(p => p.name === task.phase);
 		if (!phase) phases.push((phase = { name: task.phase, tasks: [] }));
 		phase.tasks.push(task);
+	}
+	if (!order.length) return phases;
+	const rank = new Map<string, number>();
+	order.forEach((content, at) => { if (!rank.has(content)) rank.set(content, at); });
+	for (const phase of phases) {
+		const places = phase.tasks.flatMap((task, at) => rank.has(task.content) ? [at] : []);
+		const listed = places.map(at => phase.tasks[at]!).sort((a, b) => rank.get(a.content)! - rank.get(b.content)!);
+		places.forEach((at, i) => { phase.tasks[at] = listed[i]!; });
 	}
 	return phases;
 }
@@ -432,13 +448,13 @@ export function phasesOf(tasks: Task[]): { name: string; tasks: Task[] }[] {
 const handedBackMark = (t: Task) => t.handedBack && t.status === "pending" ? ` — handed back by ${t.handedBack}: review its report` : "";
 
 // `delegation` returns the mark for a task its subagent holds (empty for any other).
-export function render(plan: Plan, wording: ToolWording, delegation: (task: Task) => string): string {
+export function render(plan: Plan, wording: ToolWording, delegation: (task: Task) => string, order: readonly string[] = []): string {
 	if (plan.error) return `Kata state unavailable${plan.parent ? ` for ${plan.parent}` : ""}: ${plan.error}. ${wording.refresh}`;
 	if (!plan.parent && !plan.local && plan.tasks.length === 0) return `No todo plan. ${wording.plan}`;
 	if (plan.tasks.length === 0) return `Kata parent ${plan.parent}: no tasks.${plan.auto && wording.bind ? ` To plan under another issue, use ${wording.bind("<issue>")}.` : ""}`;
 	const done = plan.tasks.filter(t => t.status === "completed" || t.waiting).length;
 	const lines = [`${plan.local ? "Session-local plan (Kata is unreachable; it replays into Kata when Kata returns)" : plan.parent ? `Kata parent ${plan.parent}` : "Kata tickets (no parent issue)"}: ${done}/${plan.tasks.length} done`];
-	for (const phase of phasesOf(plan.tasks)) {
+	for (const phase of phasesOf(plan.tasks, order)) {
 		lines.push(`${phase.name}:`);
 		for (const t of phase.tasks) lines.push(`  ${t.waiting ? MARK.completed : MARK[t.status]} ${listedName(t)}${t.waiting && t.prUrl ? ` — waiting on merge of ${t.prUrl}` : ""}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — started by session ${t.holder}` : ""}${delegation(t) || handedBackMark(t)}`);
 	}
@@ -453,14 +469,15 @@ export const todoSectionText = (plan: Plan, wording: ToolWording, delegation: (t
 	plan.parent || plan.tasks.some(t => t.ticket) ? `The ${wording.tool} tool is backed by Kata. Current plan:\n${render(plan, wording, delegation)}` : "";
 
 // The plan section of a prompt for a host with its own todo tracker: "" when there is no plan.
-export const nativePlanText = (plan: Plan, wording: ToolWording, delegation: (task: Task) => string) =>
-	plan.parent || plan.local || plan.tasks.some(t => t.ticket) ? `Current plan (refs in parentheses):\n${render(plan, wording, delegation)}` : "";
+// `order`: the host's list order, by content, which the tasks it lists follow (see `phasesOf`).
+export const nativePlanText = (plan: Plan, wording: ToolWording, delegation: (task: Task) => string, order: readonly string[] = []) =>
+	plan.parent || plan.local || plan.tasks.some(t => t.ticket) ? `Current plan (refs in parentheses):\n${render(plan, wording, delegation, order)}` : "";
 
 // The end-of-turn reminder of the open tasks the lead works itself (`open`), the `count`th of the session. A host that escapes markup in the text it
 // shows the model (`plain`) gets plain text and one instruction line.
 export function reminderText(parent: string | undefined, count: number, open: Task[], plain: boolean, advice: ToolAdvice = TODO_ADVICE): string {
 	const head = `Open Kata ${advice.tasks}${parent ? ` under ${parent}` : ""} (reminder ${count}/${LIMITS.maxReminders}):`;
-	const list = open.map(t => `- ${listedName(t)} — ${t.status}${handedBackMark(t)}`);
+	const list = open.map(t => `- ${listedName(t)} — ${t.status}${handedBackMark(t)}${t.prUrl && !t.ticket && advice.prUrlSaved ? ` (${t.prUrl}: ${advice.prUrlSaved})` : ""}`);
 	if (plain) return [head, ...list, `${advice.reminderNext} ${advice.reminderStop}`].join("\n");
 	return [
 		"<system-reminder>",
@@ -557,7 +574,7 @@ export const heldRefusalLine = (t: { content: string; ref: string; holder?: stri
 export const listLeavesOutLine = (listed: string, advice: string) => `The new list leaves out tasks that are still open in Kata:\n${listed}\n${advice}`;
 export const listLeavesOutUnlistedLine = (listed: string, advice: string) => `The new list leaves out tasks that are open in Kata but were never in your list:\n${listed}\n${advice}`;
 export const delegatedDoneLine = (content: string, ref: string) => `"${content}" is delegated as ${ref}: its subagent holds it. Leave it, or wait for the subagent to finish.`;
-export const closeFirstLine = (content: string, ref: string) => `"${content}" is open in Kata as ${ref}. Close it first: ${closeCommand(ref)}.`;
+export const closeFirstLine = (content: string, ref: string, exception?: string) => `"${content}" is open in Kata as ${ref}. Close it first: ${closeCommand(ref)}.${exception ? ` ${exception}` : ""}`;
 export const delegatedTicketLine = (content: string, ticket: string) => `"${content}" works ticket ${ticket}, which is delegated: its subagent holds it. Leave it, or wait for the subagent to finish.`;
 export const closeTicketFirstLine = (content: string, ticket: string) => `"${content}" is the last open item of ticket ${ticket}, which is open in Kata. Close the ticket first: ${closeCommand(ticket)}.`;
 export const ticketNotWritableLine = (content: string, why: string, claimable = false) => `"${content}": ${why}. ${claimable ? "Otherwise leave" : "Leave"} the item open or drop it from your list, or ask the user to free the ticket${claimable ? "" : "; do not work around it"}.`;
@@ -624,6 +641,11 @@ const hubClause = (hub: boolean) => hub ? ": Kata's hub is unreachable" : "";
 export const mirrorStatusFailedLine = (why: string, again: boolean, hub = false) => `Kata did not write the ticket's todo.status${hubClause(hub)} (${why}). The status was not written, and ${retryClause(again)}.`;
 export const mirrorStartFailedLine = (content: string, why: string, again: boolean, hub = false) => `Kata added "${content}" but did not start it${hubClause(hub)} (${why}). The item is added, and ${retryClause(again)}.`;
 export const mirrorLabelFailedLine = (content: string, why: string, again: boolean, hub = false) => `Kata did not add the ${NEEDS_REVIEW} label to "${content}"${hubClause(hub)} (${why}). The flag comment is on the task, and ${retryClause(again)}.`;
+// The steps of an accepted list that have no Kata issue yet, which a replay on the next prompt or resume could not make: at most five titles.
+export const planGapLine = (titles: readonly string[], list: string) => {
+	const shown = titles.slice(0, 5).map(title => `"${title}"`).join(", "), more = titles.length > 5 ? ` and ${titles.length - 5} more` : "";
+	return `Kata did not take ${titles.length === 1 ? "this step" : "these steps"} of ${list} yet: ${shown}${more}. ${titles.length === 1 ? "It has no ref, so it cannot" : "They have no refs, so they cannot"} be bound or delegated by ref until the next change or prompt creates ${titles.length === 1 ? "it" : "them"}.`;
+};
 export const mirrorOutageLine = (why: string, list: string, hub = false) => `Kata did not take the latest change to the todo list${hubClause(hub)} (${why}). The change stays in ${list}; the next change tries again.`;
 export const mirrorRefusedLine = (why: string, stays: string) => `Kata refused the latest change to the todo list (${why}). ${stays}`;
 // What stays after a refusal: `tasks` the items it concerned, `removed` how they were taken out of the list.

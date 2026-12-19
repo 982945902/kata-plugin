@@ -13,7 +13,7 @@ import type { KataShell } from "./shell";
 import type { ShellRoute } from "./shell-route";
 import type { GuardCall } from "./ref-guard";
 import type { Status } from "./status";
-import type { NativePhase, NativeRename } from "./native-mirror";
+import type { InterruptedUpdate, NativePhase, NativeRename } from "./native-mirror";
 import type { TicketCompletion } from "./autocomplete";
 import type { Ledger } from "./session-ledger";
 
@@ -155,8 +155,18 @@ export interface TodoApi {
 	batch<T>(ctx: HostContext, fn: (job: Job) => Promise<T>): Promise<T>;
 	command(ctx: HostContext, args: string): Promise<{ text: string; changed: boolean }>;
 	mirror(ctx: HostContext, phases: NativePhase[], options?: { renames?: readonly NativeRename[] }): Promise<boolean>;
+	// For a host whose hooks are processes of their own, and may be cut off before a mirror pass is saved: the accepted list of an update, kept with its landed steps beside the saved entries
+	// (`saved` and `load`), so that no later pass reopens what Kata has closed since and the list can be replayed (`recover`, within `wait` ms) when the lead next speaks: its line says which
+	// steps still have no issue, once per set of them, and never while Kata is out of reach. `begin`: before the accepted list is mirrored. `settle`: true when it cleared the record, whose last pass took every step.
+	readonly recovery: {
+		begin(list: NativePhase[]): void;
+		load(saved: InterruptedUpdate | undefined): void;
+		saved(): InterruptedUpdate | undefined;
+		settle(): boolean;
+		recover(ctx: HostContext, wait: number): Promise<{ line?: string; mark(): void }>;
+	};
 	mirrorFailed(ctx: HostContext, phases: NativePhase[]): void;
-	result(ctx: HostContext, phases: NativePhase[], options?: { applies?: boolean; plan?: boolean; read?: string }): Promise<{ notice?: string; plan?: string }>;
+	result(ctx: HostContext, phases: NativePhase[], options?: { applies?: boolean; plan?: boolean; read?: string; deferTold?: boolean }): Promise<{ notice?: string; plan?: string; ack?: () => void }>;
 	// `force`: the model's own view of the plan retries a held Kata step at once, inside a hub outage's backoff; a host's per-prompt read leaves it.
 	view(ctx: HostContext, options?: { force?: boolean }): Promise<string>;
 	// The web page of the plan item with this ref as the daemon last printed it, for a terminal link drawn now. Never saved: the address changes between runs.

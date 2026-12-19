@@ -338,18 +338,20 @@ export interface Delegates {
 	// The agent of this lead whose finding is the comment `uid`, with the handle Kata gave it.
 	finding(uid: string): { teammate: string; handle?: string } | undefined;
 	// Tickets this lead's agents marked done without being assigned them: they stay for the lead to close.
-	leftTickets(): { agent: { id: string; name: string }; ref: string; content: string }[];
+	leftTickets(): { agent: { id: string; name: string }; ref: string; content: string; entry: object }[];
 	// The tickets the delegate running in `ctx` left open that it was not yet told, marked told on its own record (the one `ctx` resolves, which a worker thread's store reaches by context only).
 	tellLeft(ctx: unknown): { ref: string; content: string }[];
 	// Whether a ticket's line was told to the lead, and the flag of it, kept on the delegate's record.
 	leadToldLeft(id: string, ref: string): boolean;
-	markLeadToldLeft(id: string, ref: string, told?: boolean): void;
+	// `entry`: the object `leftTickets` gave; a deferred mark passes it so a record or ticket replaced since is left alone.
+	markLeadToldLeft(id: string, ref: string, told?: boolean, entry?: object): void;
 	// The record of the delegate running in `ctx`, to hand back to the core (`noteLeftTicket`); a host that holds records by something other than id keeps the one it means.
 	recordOf(ctx: unknown): StoredDelegate | undefined;
 	// Notes on `record` that its delegate marked `ticket` done without being assigned it; `told`: that delegate was already told.
 	noteLeftTicket(record: StoredDelegate, ticket: string, content: string, told?: boolean): void;
 	// The lines this lead is owed about its delegates, each told once (a finding, a failure before any tool ran, a run that named nothing, an item a `Kata task:` line made); `tasks`: the plan as it is now.
-	owed(tasks: readonly Task[]): TodoNotice[];
+	// `acks`: a caller that answers only later passes a list and gets the told marks in it, to run once the answer is set; a line is told by the mark, so until it runs the next call owes the line again. Without it the lines are marked as they are read.
+	owed(tasks: readonly Task[], acks?: Array<() => void>): TodoNotice[];
 	// What a delegate is told when its turn starts: its assignment or why it has none; undefined for the lead or an agent with no record.
 	briefing(ctx: any, options: { executable: string; inbox?: string }): string | undefined;
 }
@@ -1546,7 +1548,7 @@ export function createDelegates(env: DelegatesEnv): Delegates {
 			const r = own(env.sessionId()).find(r => r.finding?.uid === uid);
 			return r && { teammate: r.teammate, handle: r.finding?.handle };
 		},
-		leftTickets: () => own(env.sessionId()).flatMap(r => (r.doneTickets ?? []).map(d => ({ agent: { id: r.id, name: nameOf(r) }, ref: d.ref, content: d.content }))),
+		leftTickets: () => own(env.sessionId()).flatMap(r => (r.doneTickets ?? []).map(d => ({ agent: { id: r.id, name: nameOf(r) }, ref: d.ref, content: d.content, entry: d }))),
 		tellLeft(ctx) {
 			const r = env.store.of(ctx), due = r?.doneTickets?.filter(d => !d.delegateTold) ?? [];
 			if (!r || !due.length) return [];
@@ -1555,9 +1557,9 @@ export function createDelegates(env: DelegatesEnv): Delegates {
 			return due.map(d => ({ ref: d.ref, content: d.content }));
 		},
 		leadToldLeft(id, ref) { return !!env.store.get(id)?.doneTickets?.find(t => sameRef(t.ref, ref))?.leadTold; },
-		markLeadToldLeft(id, ref, told = true) {
+		markLeadToldLeft(id, ref, told = true, entry) {
 			const r = env.store.get(id), d = r?.doneTickets?.find(t => sameRef(t.ref, ref));
-			if (!r || !d) return;
+			if (!r || !d || (entry && d !== entry)) return;
 			if (told) d.leadTold = true; else delete d.leadTold;
 			env.store.put(r);
 		},
@@ -1573,10 +1575,19 @@ export function createDelegates(env: DelegatesEnv): Delegates {
 			r.doneTickets = [...r.doneTickets ?? [], { ref: ticket, content, ...(told ? { delegateTold: true as const } : {}) }];
 			env.store.put(r);
 		},
-		owed(tasks) {
-			const mine = own(env.sessionId()), out: TodoNotice[] = [];
+		owed(tasks, acks) {
+			const mine = own(env.sessionId()), out: TodoNotice[] = [], marks: Array<() => void> = [];
 			// A notice is told by the flag of the object it is about, so a later finding or failure, or a record that took an id over, is told again.
-			const once = (r: DelegateRecord, about: { told?: true }) => { if (about.told) return false; about.told = true; env.store.put(r); return true; };
+			// A deferred mark runs later: it reads the record as the store holds it then and sets the flag only on the same object it told, so a record or finding replaced meanwhile is never written back or marked.
+			const once = (r: DelegateRecord, about: { told?: true }) => {
+				if (about.told) return false;
+				marks.push(() => {
+					const now = acks ? env.store.get(r.id) : r;
+					if (!now || about.told || ![now.finding, now.failure, now.unnamed, now.madeItem].includes(about as never)) return;
+					about.told = true; env.store.put(now);
+				});
+				return true;
+			};
 			for (const r of mine) if (r.finding && once(r, r.finding)) out.push({ kind: "finding", name: nameOf(r), ref: r.finding.ref, handle: r.finding.handle, outcome: r.finding.outcome });
 			for (const r of mine) if (r.exited === "failed" && !r.ranTool && r.failure && once(r, r.failure)) out.push({ kind: "delegate-failed", name: nameOf(r), reason: r.failure.reason });
 			// The agents of a run are told by the host's run plug-in.
@@ -1584,11 +1595,12 @@ export function createDelegates(env: DelegatesEnv): Delegates {
 				if (!r.exited || !isUntracked(r) || r.run !== undefined || !r.unnamed || !once(r, r.unnamed)) continue;
 				const parent = r.unnamed.parent ? namedParent(r) : undefined;
 				// A mark of the plan parent that the plan has since moved off is no news.
-				if (r.unnamed.parent && !parent) continue;
+				if (r.unnamed.parent && !parent) { marks.pop()!(); continue; }
 				const match = r.unnamed.match && resemblanceOpen(tasks, r.unnamed.match) ? r.unnamed.match : undefined;
 				out.push({ kind: "untracked", name: nameOf(r), ...(parent ? { parent } : match ? { title: match.title, ...(match.ref ? { ref: match.ref } : {}) } : {}) });
 			}
 			for (const r of mine) if (r.madeItem && r.run === undefined && once(r, r.madeItem)) out.push({ kind: "item-made", name: nameOf(r), title: r.madeItem.title, ref: r.ref ?? r.planRef ?? "" });
+			if (acks) acks.push(...marks); else for (const mark of marks) mark();
 			return out;
 		},
 		briefing(ctx, { executable, inbox }) {

@@ -206,18 +206,20 @@ async function run() {
     const next = planOf(inputOf.plan);
     if (!next) return;
     await withCore(event, async (core, ctx, state, save, root) => {
-      // The core takes its one-time lines for the lead when it builds the notice, and keeps that in its snapshot: until the answer that carries them is set, a hook cut off
-      // saves the entries as they were before, so the lines come again with the next result.
+      // The core takes the lead's one-time lines when it builds the notice and keeps that in its snapshot: until the answer that carries them is set, a hook cut off saves the entries as they were before,
+      // so those lines come again. A delegate's lines stay owed on its record until `ack`, which runs with the other marks.
       const held = structuredClone(ctx.sessionManager?.getBranch?.() ?? []) as typeof state.entries;
       atDeadline.save = () => save(held);
       try {
-        const notice = (await core.todo.result(ctx, next, { applies: true })).notice;
+        // `deferTold`: a delegate's finding or notice the result carries is marked told by `ack`, beside the other marks, not as it is read.
+        const { notice, ack } = await core.todo.result(ctx, next, { applies: true, deferTold: true });
         const section = (await core.session.beforePrompt(ctx, { contract: false, inbox: false })).sections.plan;
         const inbox = await core.session.inboxDue(ctx, LEAD_RECIPIENT);
         // The rendered plan, refs included, as a prompt carries it: sent now, so the next prompt has no news.
         const plan = root.session.ledger.unsent(LEAD_RECIPIENT, [{ name: "plan", text: section, cleared: PLAN_CLEARED }]);
         plan.mark();
         inbox.mark();
+        ack?.();
         atDeadline.save = () => save();
         context("PostToolUse", [inbox.text, notice, plan.text].filter(Boolean).join("\n\n"));
       } catch (error) {
@@ -225,7 +227,7 @@ async function run() {
         await save(held).catch(() => undefined);
         throw error;
       }
-    }, state => { state.plans = next; });
+    }, (state, _ledger, root) => { state.plans = next; root.todo.recovery.begin(next); });
     return;
   }
 
@@ -309,13 +311,16 @@ async function run() {
         await decideSupply(root, ctx, state);
       }
       const notice = name === "SessionStart" ? await updatePlanNotice(state) : { text: "", mark: () => undefined };
+      // The update_plan a deadline cut off is replayed before the plan is rendered; the lead hears of the steps it still could not create. A delegate's hooks have no part in it.
+      const gap: { line?: string; mark: () => void } = agentId ? { mark: () => undefined } : await root.todo.recovery.recover(ctx, hookLeft(name, 2_500));
       const prompt = await promptContext(core, ctx, root.session.ledger, settings.on("contract") && state.supply?.contract === "plugin");
       // The one-time lines the lead is owed (a delegate's finding, one that failed or ran untracked): told with the answer, never in a delegate's hooks.
       const owed = await owedLines(core, ctx, save);
       prompt.mark();
       notice.mark();
+      gap.mark();
       owed.done();
-      context(name, [prompt.text, owed.text, notice.text].filter(Boolean).join("\n\n"));
+      context(name, [prompt.text, owed.text, notice.text, gap.line].filter(Boolean).join("\n\n"));
     }, (state, ledger) => { if (name === "SessionStart" && RESET_SOURCES.includes(String(event.source))) resetRecipient(state, ledger); });
     return;
   }

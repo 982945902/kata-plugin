@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { realKata, until } from "../support/kata-fixture";
 import { kataWrapper } from "../support/kata-wrapper";
+import { federationOffline } from "../support/kata-errors";
 import { kataMcp } from "../support/mcp-fixture";
 import { LIMITS } from "../../plugins/codex/core/limits";
 import { updatePlanEnabled } from "../../plugins/codex/src/codex-config";
@@ -228,6 +229,7 @@ echo "$@" >> "${root}/log"
 [ ! -f "${root}/daemon-down" ] || { printf '%s\\n' '{"error":{"kind":"daemon_unavailable","code":"daemon_unavailable","message":"selected daemon is unavailable while connecting","exit_code":7}}' >&2; exit 7; }
 [ ! -f "${root}/fail-show" ] || [ "$1" != show ] || { echo 'error: boom' >&2; exit 1; }
 [ ! -f "${root}/slow-show" ] || [ "$1" != show ] || { n=0; while [ -f "${root}/slow-show" ] && [ $n -lt 80 ]; do sleep 0.1; n=$((n+1)); done; }
+[ ! -f "${root}/slow-ticket" ] || [ "$1 $2" != "show demo#zz77" ] || { n=0; while [ -f "${root}/slow-ticket" ] && [ $n -lt 80 ]; do sleep 0.1; n=$((n+1)); done; }
 [ ! -f "${root}/brief-show" ] || [ "$1" != show ] || sleep 0.7
 # demo#zz99 does not exist.
 [ "$1 $2" = "show demo#zz99" ] && { echo 'error: issue demo#zz99 not found' >&2; exit 4; }
@@ -349,6 +351,80 @@ test("Codex preserves an untracked child notice across a later spawn and plan up
     const post = f.run(E.planPost({ tool_input: { plan: [{ step: "Count the files", status: "pending" }, { step: "Write the docs", status: "pending" }] } }));
     expect(post.status).toBe(0);
     expect(JSON.parse(post.stdout).hookSpecificOutput.additionalContext).toContain("child-a ran untracked");
+  } finally { f.close(); }
+});
+
+// A lead's update_plan result takes a delegate's one-time line, then waits to learn whether a ticket another delegate left is closed (`slow-ticket` holds that read) before it sets its answer.
+// A hook cut off in that wait sent nothing, so the line stays owed to the next event.
+const DELEGATE_LINES = [
+  { name: "a finding", plant: { finding: { uid: "f1", handle: "c:abc123", ref: "demo#ab12", outcome: "completed" } }, flag: (record: any) => record.finding.told, line: "its finding is c:abc123" },
+  { name: "an item a Kata task line made", plant: { madeItem: { title: "Probe the cache", phase: "Tasks" } }, flag: (record: any) => record.madeItem.told, line: 'added plan item "Probe the cache"' },
+];
+for (const { name, plant, flag, line } of DELEGATE_LINES) {
+  const plan = [{ step: "Count the files", status: "pending" }, { step: "Write the docs", status: "pending" }];
+  const owe = (f: ReturnType<typeof planFixture>, session: string, leftTicket = false) => {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12");
+    f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "" }));
+    const state = f.state();
+    Object.assign(state.delegates.find((r: any) => r.id === "child-a"), plant);
+    // The ticket the child left for the lead; its own run was told already.
+    if (leftTicket) state.delegates.find((r: any) => r.id === "child-a").doneTickets = [{ ref: "demo#zz77", content: "Left ticket", delegateTold: true }];
+    writeFileSync(path.join(f.root, "session", `${session}.json`), JSON.stringify(state));
+  };
+  const told = (f: ReturnType<typeof planFixture>) => flag(f.state().delegates.find((r: any) => r.id === "child-a"));
+
+  test(`${name} a plan result took stays owed when the hook is cut off before its answer, and the next prompt tells it once`, { timeout: 60000 }, () => {
+    const f = planFixture("cut-owed-lead");
+    try {
+      owe(f, "cut-owed-lead", true);
+      writeFileSync(path.join(f.root, "slow-ticket"), "");
+      const cut = hook(f.root, bounded(f.env), { ...E.planPost({ tool_input: { plan } }), session_id: "cut-owed-lead", cwd: f.root });
+      expect(cut.stderr).toContain(OUT_OF_TIME);
+      expect(cut.stdout).not.toContain(line);
+      rmSync(path.join(f.root, "slow-ticket"));
+      expect(told(f)).toBeFalsy();
+      expect(contextOf(f.run(E.prompt({ prompt: "Go on" })).stdout)).toContain(line);
+      expect(told(f)).toBe(true);
+      expect(contextOf(f.run(E.prompt({ prompt: "And now" })).stdout)).not.toContain(line);
+    } finally { f.close(); }
+  });
+
+  test(`${name} a plan result tells is not told again`, { timeout: 30000 }, () => {
+    const f = planFixture("control-owed-lead");
+    try {
+      owe(f, "control-owed-lead");
+      const post = f.run(E.planPost({ tool_input: { plan } }));
+      expect(JSON.parse(post.stdout).hookSpecificOutput.additionalContext).toContain(line);
+      expect(told(f)).toBe(true);
+      expect(contextOf(f.run(E.prompt({ prompt: "Go on" })).stdout)).not.toContain(line);
+    } finally { f.close(); }
+  });
+}
+
+test("a ticket a subagent left stays owed when the plan result that took it is cut off, and the next plan result tells it once", { timeout: 60000 }, () => {
+  const f = planFixture("cut-ticket-lead");
+  const plan = [{ step: "Count the files", status: "pending" }, { step: "Write the docs", status: "pending" }];
+  const line = "marked ticket demo#zz77";
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12");
+    f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "" }));
+    const state = f.state();
+    state.delegates.find((r: any) => r.id === "child-a").doneTickets = [{ ref: "demo#zz77", content: "Left ticket", delegateTold: true }];
+    writeFileSync(path.join(f.root, "session", "cut-ticket-lead.json"), JSON.stringify(state));
+    const told = () => f.state().delegates.find((r: any) => r.id === "child-a").doneTickets[0].leadTold;
+    writeFileSync(path.join(f.root, "slow-ticket"), "");
+    const cut = hook(f.root, bounded(f.env), { ...E.planPost({ tool_input: { plan } }), session_id: "cut-ticket-lead", cwd: f.root });
+    expect(cut.stderr).toContain(OUT_OF_TIME);
+    rmSync(path.join(f.root, "slow-ticket"));
+    expect(told()).toBeFalsy();
+    const again = f.run(E.planPost({ tool_input: { plan } }));
+    expect(contextOf(again.stdout)).toContain(line);
+    expect(told()).toBe(true);
+    expect(contextOf(f.run(E.planPost({ tool_input: { plan } })).stdout)).not.toContain(line);
   } finally { f.close(); }
 });
 
@@ -2132,4 +2208,284 @@ test("Codex tells a kept claim of a bare id once, under its qualified ref, when 
   const told = await s.claim(s.second, undefined, true);
   if (told) expect(told).toContain(s.second);
   expect(await s.claim(s.second)).not.toContain("still adds");
+});
+
+// A real-Kata lead whose accepted update_plan of seven steps was cut off at the hook's deadline: each `kata create` runs, then holds its answer for 1.45 s, so the hook ends with some of
+// the steps made in Kata and the process that made the next one gone. `calls` are the Kata calls of every hook since.
+async function cutPlan(session: string) {
+  const root = real.cwd, data = path.join(real.scratch, `plugin-${session}`);
+  const kw = kataWrapper(real.scratch, { target: real.binary, name: `cut-${session}` });
+  const delay = path.join(real.scratch, `delay-${session}`), afterScript = path.join(real.scratch, `after-${session}.sh`);
+  writeFileSync(afterScript, `#!/bin/sh\n"${kw.path}" "$@"\ncode=$?\n[ "$1" != create ] || [ ! -e "${delay}" ] || sleep 1.45\nexit $code\n`);
+  chmodSync(afterScript, 0o755);
+  const env: NodeJS.ProcessEnv = { ...real.env, PLUGIN_DATA: data, KATA_CODEX_EXECUTABLE: afterScript };
+  const run = (event: Record<string, unknown>, extra: NodeJS.ProcessEnv = {}) => hook(root, { ...env, ...extra }, { ...event, session_id: session, cwd: root });
+  const parent = `codextest#${/OK create (\w+)/.exec((await real.run(["create", `Cut parent ${session}`, "--agent", "--idempotency-key", `${session}-parent`], root, undefined, real.env)).stdout)![1]}`;
+  const claimed = await real.run(["claim", parent], root, undefined, real.env);
+  expect(claimed.code).toBe(0);
+  const steps = Array.from({ length: 7 }, (_, at) => `Cut step ${at} ${session}`);
+  const plan = (statuses: Record<string, string> = {}) => ({ tool_input: { plan: steps.map(step => ({ step, status: statuses[step] ?? "pending" })) }, tool_use_id: `exec-${session}-${Math.random()}` });
+  const children = async (): Promise<{ ref: string; title: string; status: string }[]> =>
+    JSON.parse((await real.run(["show", parent, "--json"], root, undefined, real.env)).stdout).children.map((c: any) => ({ ref: `codextest#${c.short_id}`, title: c.title as string, status: c.status as string })).sort((a: any, b: any) => a.title.localeCompare(b.title));
+  const claim = { tool_use_id: `exec-claim-${session}`, tool_input: { command: `kata claim ${parent}` } };
+  run(E.start());
+  run(E.bashPre(claim));
+  run(E.bashPost({ ...claim, tool_response: claimed.stdout }));
+  const first = { tool_input: { plan: [{ step: steps[0], status: "pending" }] }, tool_use_id: `exec-first-${session}` };
+  run(E.planPre(first));
+  run(E.planPost(first));
+  expect((await children()).map(child => child.title)).toEqual([steps[0]]);
+  writeFileSync(delay, "");
+  const call = plan();
+  run(E.planPre(call));
+  const cut = run(E.planPost(call), { KATA_CODEX_HOOK_BUDGET_MS: "4500" });
+  expect(cut.status).toBe(0);
+  rmSync(delay);
+  const landed = await children();
+  expect(landed.length).toBeGreaterThan(1);
+  expect(landed.length).toBeLessThan(steps.length);
+  return { run, steps, plan, parent, children, landed, kw, root, data, state: () => JSON.parse(readFileSync(path.join(data, "session", `${session}.json`), "utf8")) };
+}
+
+// The cut-off plan, the steps it made closed in Kata (the first one after the plan's own, and the last, whose create may have landed with no pass left to record it), and then the whole list sent again.
+async function closedAfterCut(session: string, prompted: boolean) {
+  const s = await cutPlan(session);
+  const closing = [...new Set([s.landed[1]!, s.landed[s.landed.length - 1]!])];
+  for (const child of closing) {
+    expect((await real.run(["claim", child.ref], s.root, undefined, real.env)).code).toBe(0);
+    const done = await real.run(["close", child.ref, "--done", "--message", "Counted the files and checked the total by hand here.", "--test", "true"], s.root, undefined, real.env);
+    expect(done.code).toBe(0);
+  }
+  s.kw.forgetCalls();
+  if (prompted) expect(s.run(E.prompt({ prompt: "Continue" })).status).toBe(0);
+  const call = s.plan(Object.fromEntries(closing.map(child => [child.title, "completed"])));
+  expect(s.run(E.planPre(call)).stdout).toBe("");
+  expect(s.run(E.planPost(call)).status).toBe(0);
+  expect(s.kw.kataCalls().filter(argv => argv.startsWith("reopen"))).toEqual([]);
+  const after = await s.children();
+  expect(after.map(child => child.title).sort()).toEqual([...s.steps].sort());
+  for (const child of closing) expect(after.find(c => c.title === child.title)!.status).toBe("closed");
+}
+
+test("a prompt after a cut-off update_plan never reopens a step closed since, and the next whole list is accepted", { timeout: 120000 }, () => closedAfterCut("cut-closed", true));
+test("a whole list sent right after a cut-off update_plan never reopens a step closed since", { timeout: 120000 }, () => closedAfterCut("cut-closed-bare", false));
+
+// What the lead's next prompt, or a resume, does for the steps a cut-off update_plan left without an issue: it makes them, from the saved record, and shows each one's ref.
+async function recoveredBy(session: string, event: () => Record<string, unknown>) {
+  const s = await cutPlan(session);
+  s.kw.forgetCalls();
+  const context = contextOf(s.run(event()).stdout);
+  const after = await s.children();
+  expect(after.map(child => child.title).sort()).toEqual([...s.steps].sort());
+  for (const child of after) expect(context).toContain(`${child.title} (${child.ref})`);
+  expect(context).not.toContain("did not take");
+  expect(s.state().interrupted).toBeUndefined();
+  // Nothing is made again, by the next prompt or by a whole list that repeats the one accepted.
+  s.kw.forgetCalls();
+  s.run(E.prompt({ prompt: "Continue" }));
+  const call = s.plan();
+  expect(s.run(E.planPre(call)).stdout).toBe("");
+  s.run(E.planPost(call));
+  expect(s.kw.kataCalls().filter(argv => argv.startsWith("create"))).toEqual([]);
+}
+
+test("a prompt after a cut-off update_plan makes the steps it left out, once, and shows their refs", { timeout: 120000 }, () => recoveredBy("cut-prompt", () => E.prompt({ prompt: "Continue" })));
+test("a resume after a cut-off update_plan makes the steps it left out, once, and shows their refs", { timeout: 120000 }, () => recoveredBy("cut-resume", () => E.resume()));
+
+test("a prompt while Kata is out of reach recovers nothing and says nothing of the steps left out; the first one after it does", { timeout: 120000 }, async () => {
+  const s = await cutPlan("cut-down");
+  s.kw.kataDown();
+  const during = contextOf(s.run(E.prompt({ prompt: "Continue" })).stdout);
+  expect(during).not.toContain("did not take");
+  expect(s.state().interrupted.list).toBeDefined();
+  s.kw.kataDown(false);
+  const after = contextOf(s.run(E.prompt({ prompt: "Continue" })).stdout);
+  expect(after).toContain(`${s.steps[6]} (`);
+  expect((await s.children()).map(child => child.title).sort()).toEqual([...s.steps].sort());
+});
+
+// A real-Kata lead (its own automatic parent) whose update_plan lists go through the hooks: the plan text each result and each resume carries, and the Kata calls the lists made.
+function orderedLead(session: string) {
+  const root = real.cwd, data = path.join(real.scratch, `plugin-${session}`);
+  const kw = kataWrapper(real.scratch, { target: real.binary, name: `order-${session}` });
+  const env: NodeJS.ProcessEnv = { ...real.env, PLUGIN_DATA: data, KATA_CODEX_EXECUTABLE: kw.path };
+  const run = (event: Record<string, unknown>) => hook(root, env, { ...event, session_id: session, cwd: root });
+  let n = 0;
+  const send = (...steps: string[]) => {
+    const call = { tool_input: { plan: steps.map(step => ({ step: `${step} ${session}`, status: "pending" })) }, tool_use_id: `exec-${session}-${++n}` };
+    expect(run(E.planPre(call)).stdout).toBe("");
+    return contextOf(run(E.planPost(call)).stdout);
+  };
+  // The steps of a plan text in the order it shows them.
+  const shown = (text: string) => [...text.matchAll(new RegExp(`\\] (\\w+) ${session}`, "g"))].map(match => match[1]);
+  run(E.start());
+  return { run, send, shown, kw, env, calls: (verb: string) => kw.kataCalls().filter(argv => argv.startsWith(`${verb} `)) };
+}
+
+test("Codex shows a reordered update_plan in its new order, at once and after a resume, without touching an issue", { timeout: 90000 }, async () => {
+  const s = orderedLead("order-reverse");
+  expect(s.shown(s.send("Backup", "Deploy"))).toEqual(["Backup", "Deploy"]);
+  s.kw.forgetCalls();
+  expect(s.shown(s.send("Deploy", "Backup"))).toEqual(["Deploy", "Backup"]);
+  expect(s.shown(contextOf(s.run(E.resume()).stdout))).toEqual(["Deploy", "Backup"]);
+  for (const verb of ["create", "reopen", "close", "edit"]) expect(s.calls(verb)).toEqual([]);
+});
+
+test("Codex puts a step inserted between two existing ones between them in the plan", { timeout: 90000 }, async () => {
+  const s = orderedLead("order-insert");
+  s.send("Backup", "Deploy");
+  s.kw.forgetCalls();
+  expect(s.shown(s.send("Backup", "Verify", "Deploy"))).toEqual(["Backup", "Verify", "Deploy"]);
+  expect(s.calls("create")).toHaveLength(1);
+  expect(s.shown(contextOf(s.run(E.resume()).stdout))).toEqual(["Backup", "Verify", "Deploy"]);
+});
+
+// A real-Kata lead whose plan holds the given steps (the first in progress, the rest pending), and what a PR-awaiting-merge step needs.
+async function prLead(session: string, steps: string[]) {
+  const root = real.cwd, data = path.join(real.scratch, `plugin-${session}`);
+  const env: NodeJS.ProcessEnv = { ...real.env, PLUGIN_DATA: data, KATA_CODEX_EXECUTABLE: real.binary };
+  const run = (event: Record<string, unknown>) => hook(root, env, { ...event, session_id: session, cwd: root });
+  let n = 0;
+  const send = (statuses: string[]) => {
+    const call = { tool_input: { plan: steps.map((step, i) => ({ step, status: statuses[i] })) }, tool_use_id: `exec-${++n}` };
+    const pre = run(E.planPre(call));
+    return { pre, post: pre.stdout.includes("deny") ? undefined : run(E.planPost(call)) };
+  };
+  const first = send(steps.map((_, i) => i === 0 ? "in_progress" : "pending"));
+  const refOf = (step: string) => new RegExp(`${step} \\((codextest#[a-z0-9]+)\\)`).exec(contextOf(first.post!.stdout))![1]!;
+  const show = async (ref: string) => JSON.parse((await real.run(["show", ref, "--json"], root, undefined, env)).stdout).issue;
+  const setUrl = async (ref: string, url: string) => expect((await real.run(["meta", "set", ref, "work.pr_url", url], root, undefined, env)).code).toBe(0);
+  const stop = () => run(E.stop({ last_assistant_message: "Waiting on review." }));
+  return { run, send, refOf, show, setUrl, stop, start: () => run(E.start()) };
+}
+
+test("Codex's rules say that a regular step waiting only on review or merge gets its PR URL saved first and is then sent completed, with the issue left open", () => {
+  const f = planFixture("pr-rules");
+  try {
+    const rules = contextOf(f.run(E.start()).stdout);
+    expect(rules).toContain("is open in Kata, except a regular step with work.pr_url set, below");
+    expect(rules).toContain("leave the step and its issue open; run `kata meta set <ref> work.pr_url <url>` yourself. Only a regular step where just review or merge remains is the exception: after work.pr_url is set, send it completed; its issue stays open until the PR merges");
+  } finally { f.close(); }
+});
+
+test("a regular Codex step with its PR URL saved and sent completed is waiting: neither Stop, before or after a new prompt, blocks on it, and its issue stays open", { timeout: 90000 }, async () => {
+  const f = await prLead("pr-wait-real", ["Open the pull request"]);
+  f.start();
+  const ref = f.refOf("Open the pull request");
+  await f.setUrl(ref, "https://github.com/acme/demo/pull/7");
+  f.run(POLLED);
+  // Before it is completed, the step with a URL is still named, with the hint.
+  const before = JSON.parse(f.stop().stdout);
+  expect(before.reason).toContain(`Open the pull request (${ref})`);
+  expect(before.reason).toContain("PR URL saved; if only review or merge remains, send the step completed");
+  const done = f.send(["completed"]);
+  expect(done.pre.stdout).not.toContain("deny");
+  expect(contextOf(done.post!.stdout)).toContain("waiting on merge of https://github.com/acme/demo/pull/7");
+  f.run(POLLED);
+  expect(f.stop().stdout).toBe("");
+  f.run(E.prompt({ prompt: "What did the hook do?" }));
+  f.run(POLLED);
+  expect(f.stop().stdout).toBe("");
+  const issue = await f.show(ref);
+  expect(issue.status).toBe("open");
+  expect(issue.metadata["work.pr_url"]).toBe("https://github.com/acme/demo/pull/7");
+});
+
+test("a Codex step with a draft PR URL beside a waiting step is still named by Stop with the hint, and the waiting step is not", { timeout: 90000 }, async () => {
+  const f = await prLead("pr-draft-real", ["Ship the first part", "Ship the draft part"]);
+  f.start();
+  const [one, two] = [f.refOf("Ship the first part"), f.refOf("Ship the draft part")];
+  await f.setUrl(one, "https://github.com/acme/demo/pull/8");
+  await f.setUrl(two, "https://github.com/acme/demo/pull/9");
+  f.send(["completed", "in_progress"]);
+  f.run(POLLED);
+  const reason = JSON.parse(f.stop().stdout).reason as string;
+  expect(reason).toContain(`Ship the draft part (${two})`);
+  expect(reason).toContain("PR URL saved; if only review or merge remains");
+  expect(reason).not.toContain(`Ship the first part (${one})`);
+  f.run(E.prompt({ prompt: "Continue" }));
+  f.run(POLLED);
+  expect(JSON.parse(f.stop().stdout).reason).not.toContain(`Ship the first part (${one})`);
+});
+
+test("a regular Codex step without a PR URL is refused completed until its issue is closed, and the refusal names the PR exception", { timeout: 90000 }, async () => {
+  const f = await prLead("pr-none-real", ["Write the notes"]);
+  f.start();
+  const ref = f.refOf("Write the notes");
+  const refused = f.send(["completed"]);
+  expect(refused.pre.stdout).toContain(`Close it first`);
+  expect(refused.pre.stdout).toContain(`only review or merge remains, first run \`kata meta set ${ref} work.pr_url <url>\``);
+  expect((await f.show(ref)).status).toBe("open");
+});
+
+// A hook whose pass took every step but was cut before the entries were saved leaves the entries as they were: the record it saves has no sign that it finished, so the hooks after it replay it.
+test("a hook of any kind after a cut update_plan leaves the record, even one a cut after the pass wrote as finished, so the next list reopens nothing", { timeout: 120000 }, async () => {
+  const s = await cutPlan("cut-after-pass");
+  const file = path.join(s.data, "session", "cut-after-pass.json");
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...saved, interrupted: { ...saved.interrupted, done: true } }));
+  s.run(E.bashPre({ tool_use_id: "exec-any", tool_input: { command: "kata list" } }));
+  s.run(E.stop({ last_assistant_message: "Done for now." }));
+  expect(s.state().interrupted).toBeDefined();
+  const closed = s.landed[1]!;
+  expect((await real.run(["claim", closed.ref], s.root, undefined, real.env)).code).toBe(0);
+  expect((await real.run(["close", closed.ref, "--done", "--message", "Counted the files and checked the total by hand here.", "--test", "true"], s.root, undefined, real.env)).code).toBe(0);
+  s.kw.forgetCalls();
+  const call = s.plan({ [closed.title]: "completed" });
+  expect(s.run(E.planPre(call)).stdout).toBe("");
+  expect(s.run(E.planPost(call)).status).toBe(0);
+  expect(s.kw.kataCalls().filter(argv => argv.startsWith("reopen"))).toEqual([]);
+  expect((await s.children()).find(child => child.title === closed.title)!.status).toBe("closed");
+});
+
+test("the lead is told once, across hook processes, which steps of a cut-off update_plan still have no issue", { timeout: 120000 }, async () => {
+  const s = await cutPlan("cut-told");
+  // The hub does not answer the creates the replay needs: the daemon is up, so the steps stay without issues and are named.
+  s.kw.refuse("create*", federationOffline());
+  const missing = s.steps.filter(step => !s.landed.some(child => child.title === step));
+  const told = contextOf(s.run(E.prompt({ prompt: "Continue" })).stdout);
+  expect(told).toContain("did not take");
+  for (const step of missing) expect(told).toContain(`"${step}"`);
+  for (const child of s.landed) expect(told.split("did not take")[1]).not.toContain(`"${child.title}"`);
+  expect(s.state().interrupted.told).toBeDefined();
+  expect(contextOf(s.run(E.prompt({ prompt: "Continue again" })).stdout)).not.toContain("did not take");
+  s.kw.refuse(undefined);
+  const after = contextOf(s.run(E.prompt({ prompt: "Once more" })).stdout);
+  expect(after).not.toContain("did not take");
+  expect((await s.children()).map(child => child.title).sort()).toEqual([...s.steps].sort());
+});
+
+test("a delegate's start and prompt recover nothing: the replay belongs to the lead's events", { timeout: 120000 }, async () => {
+  const s = await cutPlan("cut-delegate");
+  s.kw.forgetCalls();
+  s.run(E.subStart({ agent_id: "child-x", transcript_path: "/nope" }));
+  s.run(E.prompt({ prompt: "Delegate prompt", agent_id: "child-x" }));
+  expect(s.kw.kataCalls().filter(argv => argv.startsWith("create"))).toEqual([]);
+  expect((await s.children()).length).toBeLessThan(s.steps.length);
+});
+
+test("an update_plan that only reordered the list and was cut off is replayed with its order on the next prompt", { timeout: 120000 }, async () => {
+  const s = orderedLead("order-cut");
+  s.send("Backup", "Deploy");
+  const kw = s.kw;
+  // Every Kata call is held past the hook's budget: the reorder is accepted, and its hook is cut before it mirrors anything.
+  kw.holdCalls();
+  const call = { tool_input: { plan: [{ step: "Deploy order-cut", status: "pending" }, { step: "Backup order-cut", status: "pending" }] }, tool_use_id: "exec-order-cut-reorder" };
+  const cut = hook(real.cwd, { ...s.env, KATA_CODEX_HOOK_BUDGET_MS: "3000" }, { ...E.planPost(call), session_id: "order-cut", cwd: real.cwd });
+  kw.releaseCalls();
+  expect(cut.stderr).toContain(OUT_OF_TIME);
+  const next = contextOf(s.run(E.prompt({ prompt: "Continue" })).stdout);
+  expect(s.shown(next)).toEqual(["Deploy", "Backup"]);
+  // The parent and the two steps are the only issues ever made.
+  expect(s.calls("create")).toHaveLength(3);
+  for (const verb of ["reopen", "close", "edit"]) expect(s.calls(verb)).toEqual([]);
+});
+
+test("the Stop reminder lists the open steps in the order of the last update_plan", { timeout: 90000 }, () => {
+  const s = orderedLead("order-stop");
+  s.send("Backup", "Deploy");
+  s.send("Deploy", "Backup");
+  const reason = JSON.parse(s.run(E.stop({ last_assistant_message: "Done for now." })).stdout).reason as string;
+  expect(reason.indexOf("Deploy order-stop")).toBeGreaterThan(-1);
+  expect(reason.indexOf("Deploy order-stop")).toBeLessThan(reason.indexOf("Backup order-stop"));
 });

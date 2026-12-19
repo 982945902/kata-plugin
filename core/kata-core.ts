@@ -579,6 +579,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		try {
 			const shown = await showParent(job, ref, cwd);
 			await rehome(job, shown, ref, cwd);
+			state.parentUid = shown.issue.uid ? { ref: state.plan.parent!, uid: shown.issue.uid } : undefined;
 			const children = shown.children ?? [];
 			loaded = children;
 			const done = new Set<string>();
@@ -2109,7 +2110,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		return {
 			parent: state.plan.parent, workspace: state.plan.workspace, label: state.plan.label, ...(state.plan.local ? { local: true as const } : {}),
 			...(state.plan.error ? { error: render(state.plan, wording, delegation) } : {}),
-			phases: phasesOf(state.plan.error ? [] : state.plan.tasks).map(p => ({
+			phases: phasesOf(state.plan.error ? [] : state.plan.tasks, state.native.order).map(p => ({
 				name: p.name,
 				tasks: p.tasks.map(t => { const held = t.ticket ? liveHolderOf(t) : undefined; return { content: t.content, status: t.status, ref: t.ticket ?? t.ref, ...(t.blocker ? { blocker: t.blocker } : {}), ...(t.pr ? { pr: t.pr } : {}), ...(held ? { held } : {}) }; }),
 			})),
@@ -2183,12 +2184,13 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	const saveSoon = () => { void serial(async job => { persist(job); }).catch(debug); };
 	// What the lead is owed beyond its plan, taken once: Kata's verdicts on its delegates' comments are read first (within `budget`), then each delegate's
 	// finding, failure, untracked and run notices, and the one-time lines queued for the lead.
-	async function owedNotices(ctx: HostContext, budget?: number): Promise<{ delegate: TodoNotice[]; lead: string[] }> {
+	async function owedNotices(ctx: HostContext, budget?: number, acks?: Array<() => void>): Promise<{ delegate: TodoNotice[]; lead: string[] }> {
 		if (main(ctx)) await bounded(verdicts.poll(), budget);
 		// The delegates' findings, failures and untracked runs, and the lines of a Workflow run, each told once.
-		const delegate: TodoNotice[] = isCurrentLead(ctx) ? [...delegates.owed(state.plan.tasks), ...(options.workflow?.owed(ctx) ?? []).map((line): TodoNotice => ({ kind: "lead", line }))] : [];
+		const delegate: TodoNotice[] = isCurrentLead(ctx) ? [...delegates.owed(state.plan.tasks, acks), ...(options.workflow?.owed(ctx) ?? []).map((line): TodoNotice => ({ kind: "lead", line }))] : [];
 		const lead = leadLines(ctx);
-		if (delegate.length || lead.length) saveSoon();
+		// A deferred delegate line is marked, and saved, by its ack.
+		if ((acks ? 0 : delegate.length) || lead.length) saveSoon();
 		return { delegate, lead };
 	}
 	const unassigned = (ctx: HostContext) => !main(ctx) && !delegates.assignment(ctx);
@@ -2262,7 +2264,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	function nativePlanSection(ctx: HostContext): string | undefined {
 		const known = !main(ctx) || (currentId === sid(ctx) && (state.plan.local || state.planRead));
 		if (!known) return undefined;
-		return nativePlanText(state.plan, wording, delegation);
+		return nativePlanText(state.plan, wording, delegation, state.native.order);
 	}
 
 	// One `todo` call of the tool: the input is checked against the tool's schema first, whatever the host did.
@@ -2544,7 +2546,9 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		// A Workflow, a subagent or a shell is still running or pending: a stop now is not an idle one, so it neither reminds nor counts. A monitor alone does not hold it.
 		if (waiting) return;
 		const waited = options.workflow?.waited() ?? new Set<string>();
-		const open = state.plan.tasks.filter(t => (t.status === "pending" || t.status === "in_progress") && !t.waiting && leads(t) && !waited.has(t.ref) && !closing(t.ref));
+		// A host's list order shows here as it does in the plan.
+		const ordered = state.native.order.length ? phasesOf(state.plan.tasks, state.native.order).flatMap(p => p.tasks) : state.plan.tasks;
+		const open = ordered.filter(t => (t.status === "pending" || t.status === "in_progress") && !t.waiting && leads(t) && !waited.has(t.ref) && !closing(t.ref));
 		if (open.length === 0 || ledger.reminders >= LIMITS.maxReminders || !ledger.progressed) return;
 		// Do not push past a question the assistant just asked the user.
 		const last = [...(messages)].reverse().find((m: any) => m?.role === "assistant");
@@ -2860,6 +2864,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			batch,
 			command,
 			mirror: nativeMirror.mirror,
+			recovery: nativeMirror.recovery,
 			mirrorFailed: nativeMirror.mirrorFailed,
 			result: nativeMirror.todoResult,
 			view: viewNotice,
