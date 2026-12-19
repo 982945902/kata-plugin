@@ -1,16 +1,18 @@
-import { GUARDED_TOOLS, MCP_WRITES, assistantMessage, codexSpawnText, SPAWN_PHASE, trackFreeSpawns, PLAN_UPDATED, bindsOrCloses, atDeadline, hookLeft, hookSignal, notes, sessionStore, outgoing, recordHook, settings, withCore, type CodexEvent, type CodexState } from "./codex-runtime";
+import { GUARDED_TOOLS, MCP_WRITES, assistantMessage, codexSpawnText, SPAWN_PHASE, trackFreeSpawns, PLAN_UPDATED, bindsOrCloses, atDeadline, dataRoot, hookLeft, hookSignal, notes, sessionStore, outgoing, recordHook, settings, withCore, type CodexEvent, type CodexState } from "./codex-runtime";
 import { LEAD_RECIPIENT, PLAN_CLEARED, type Ledger } from "../core/session-ledger";
 import { LockTimeout } from "../core/file-session";
 import { updatePlanEnabled } from "./codex-config";
 import type { NativePhase } from "../core/native-mirror";
 import { createReadStream } from "node:fs";
 import { mcpVerb } from "../core/mcp";
+import { quote } from "../core/shell-lex";
+import path from "node:path";
 import { createInterface } from "node:readline";
 import { supplierOf, unclearText } from "../core/agent-hook";
 import type { KataCore } from "../core/core-api";
 import type { HostContext } from "../core/host-types";
 
-// Codex 0.174.0's spawn tool, with default features and with multi_agent_v2.
+// The spawn tool with a `task_name` (`collaborationspawn_agent`) comes with multi_agent_v2; on Codex 0.179.0 with it off, the spawn tool has no `task_name`, and the hook matcher does not match its name.
 const SPAWN = "collaborationspawn_agent";
 
 const input = await new Promise<string>(resolve => {
@@ -28,6 +30,8 @@ const event: CodexEvent = (() => {
 })();
 const name = String(event.hook_event_name || "");
 const tool = String(event.tool_name || "");
+// Codex has no /kata status; the launcher of the plugin folder that is running prints it, reading the data folder this hook writes (a pasted command has no PLUGIN_DATA of its own).
+const STATUS_COMMAND = `sh ${quote(path.join(path.resolve(import.meta.dir, ".."), "src", "run.sh"))} status --data ${quote(dataRoot())}`;
 const rootId = String(event.session_id || "unknown");
 const asObject = (value: unknown): Record<string, any> => value && typeof value === "object" ? value as Record<string, any> : {};
 const agentId = typeof event.agent_id === "string" && event.agent_id ? event.agent_id : undefined;
@@ -291,7 +295,7 @@ async function run() {
       // Whether Kata can serve this session, and Kata's contract hook is installed: the core owes the user the answer as a warning, which the hook's answer carries as its system message.
       if (name === "SessionStart" && !agentId) {
         // With the switch on, the plugin supplies a missing contract, so a missing hook is no problem to report.
-        await Promise.race([root.session.startupNotice(ctx, { hook: settings.on("contract") ? undefined : settings.host }).catch(() => undefined), new Promise(resolve => setTimeout(resolve, 1_500))]);
+        await Promise.race([root.session.startupNotice(ctx, { hook: settings.on("contract") ? undefined : settings.host, status: STATUS_COMMAND }).catch(() => undefined), new Promise(resolve => setTimeout(resolve, 1_500))]);
         await decideSupply(root, ctx, state);
       }
       const notice = name === "SessionStart" ? await updatePlanNotice(state) : { text: "", mark: () => undefined };

@@ -8,7 +8,7 @@ import { payload, rolloutLine, schemaOf } from "./codex-fixtures";
 import { validate } from "./json-schema";
 import { PLUGIN_VERSION } from "../../plugins/codex/core/version";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -225,6 +225,7 @@ function planFixture(session: string, seed = true, titles = ["Count the files", 
   const item = (id: string, title: string) => `  "show demo#${id}"*) printf '{"issue":{"short_id":"${id}","qualified_id":"demo#${id}","uid":"u-${id}","title":"${title}","status":"open","owner":"codex-builder","metadata":{"todo.phase":"Tasks","teammate":"%s"},"labels":[],"revision":2},"children":[],"labels":[]}\\n' "$(cat "${root}/teammate-${id}" 2>/dev/null)" ;;`;
   writeFileSync(fake, `#!/bin/sh
 echo "$@" >> "${root}/log"
+[ ! -f "${root}/daemon-down" ] || { printf '%s\\n' '{"error":{"kind":"daemon_unavailable","code":"daemon_unavailable","message":"selected daemon is unavailable while connecting","exit_code":7}}' >&2; exit 7; }
 [ ! -f "${root}/fail-show" ] || [ "$1" != show ] || { echo 'error: boom' >&2; exit 1; }
 [ ! -f "${root}/slow-show" ] || [ "$1" != show ] || { n=0; while [ -f "${root}/slow-show" ] && [ $n -lt 80 ]; do sleep 0.1; n=$((n+1)); done; }
 [ ! -f "${root}/brief-show" ] || [ "$1" != show ] || sleep 0.7
@@ -282,7 +283,12 @@ test("Codex binds two same-type children by rollout agent_path and records their
   const f = planFixture("bind-lead");
   try {
     // The lead is told how to name an item in task_name.
-    expect(JSON.parse(f.run(E.start()).stdout).hookSpecificOutput.additionalContext).toContain("`kata_plugin_ab12`");
+    const leadText = JSON.parse(f.run(E.start()).stdout).hookSpecificOutput.additionalContext;
+    expect(leadText).toContain("`kata_plugin_ab12`");
+    // A spawn tool without task_name leaves the issue with the lead.
+    expect(leadText).toContain("Without `task_name` the delegate has no issue");
+    expect(leadText).toContain("get its answer");
+    expect(leadText).toContain("posted on the plan parent");
     expect(f.spawn("call-a", "demo_ab12").stdout).toBe("");
     const startA = f.start("child-a", "/root/demo_ab12");
     // A subagent hears its assignment only, not the lead's plan or update_plan rules.
@@ -564,6 +570,24 @@ test("the config reading of update_plan follows the table, dotted, inline and pr
     expect(await reading("[features]\nenabled = true\n")).toBe("no");
     // A profile may turn it on without the config's own table saying so.
     expect(await reading("[profiles.work.tools.update_plan]\nenabled = true\n")).toBe("unknown");
+    // Text inside a multiline string, in either quoting style, is not a setting.
+    for (const q of ['"""', "'''"]) {
+      expect(await reading(`tools.update_plan.enabled = true\ndeveloper_instructions = ${q}\n[tools.update_plan]\nenabled = false\n${q}\n`)).toBe("yes");
+      expect(await reading(`tools.update_plan.enabled = false\ndeveloper_instructions = ${q}\n[tools.update_plan]\nenabled = true\n${q}\n`)).toBe("no");
+      expect(await reading(`developer_instructions = ${q}\nprofiles.x.update_plan\n${q}\n[tools.update_plan]\nenabled = true\n`)).toBe("yes");
+    }
+    // A quote inside the string, an escaped delimiter and a comment's quotes do not end or start it early.
+    expect(await reading('x = """\\"""\n[tools.update_plan]\nenabled = false\n"""\ntools.update_plan.enabled = true\n')).toBe("yes");
+    expect(await reading('# """\n[tools.update_plan]\nenabled = true\n')).toBe("yes");
+    expect(await reading('x = """a"""\n[tools.update_plan]\nenabled = true\n')).toBe("yes");
+    expect(await reading("x = '''a'''\n[tools.update_plan]\nenabled = true\n")).toBe("yes");
+    // A line of a multiline array that looks like a header is not one.
+    expect(await reading("[tools.update_plan]\nlist = [\n  [1, 2],\n  [3, 4]\n]\nenabled = true\n")).toBe("yes");
+    expect(await reading("[tools.update_plan]\nlist = [\n  [1, 2],\n  [3]\n]\nenabled = true\n")).toBe("yes");
+    expect(await reading('[tools.update_plan]\nlist = [\n  ["x"], # row\n  ["a]b"]\n]\nenabled = true\n')).toBe("yes");
+    // A multiline string may end in one or two quotes before its delimiter; the line's own brackets still close.
+    expect(await reading('list = ["""a""""]\n[tools.update_plan]\nenabled = true\n')).toBe("yes");
+    expect(await reading("list = ['''a''''']\n[tools.update_plan]\nenabled = true\n")).toBe("yes");
     rmSync(path.join(dir, "config.toml"));
     mkdirSync(path.join(dir, "config.toml"));
     expect(await updatePlanEnabled({ CODEX_HOME: dir })).toEqual({ enabled: "unknown", file: path.join(dir, "config.toml") });
@@ -837,6 +861,34 @@ test("status shows the folder's undelivered warnings and a local plan waiting to
     expect(out).toMatch(/^local plan +waiting to replay into Kata$/m);
     writeFileSync(file, saved("/elsewhere", true, [{ message: "Not this folder.", at: 1 }]));
     expect(f.status()).not.toMatch(/^warnings|^local plan/m);
+  } finally { f.close(); }
+});
+
+test("status keeps the newest readable session of the folder when other session files are broken", () => {
+  const f = statusFixture();
+  try {
+    const dir = path.join(f.data, "session");
+    mkdirSync(dir, { recursive: true });
+    const saved = (workspace: string, message: string) => JSON.stringify({ entries: [{ type: "custom", customType: "io.kata.codex.state", data: { version: 1, plan: { workspace, local: true, tasks: [] } } }], owed: [{ message, at: 1 }] });
+    const here = path.resolve(import.meta.dir, "../..");
+    const set = (name: string, body: string, secondsAgo: number) => { const file = path.join(dir, name); writeFileSync(file, body); const at = new Date(Date.now() - secondsAgo * 1000); utimesSync(file, at, at); };
+    set("older.json", saved(here, "Older match."), 30);
+    set("newer.json", saved(here, "Newer match."), 20);
+    set("elsewhere.json", saved("/elsewhere", "Other folder."), 5);
+    expect(f.status()).toMatch(/^warnings +1 undelivered: Newer match\.$/m);
+    expect(f.status()).not.toMatch(/^unreadable/m);
+
+    set("corrupt.json", "{ secret-token", 1);
+    // A file that vanished during the scan is not a problem; one that exists but cannot be read is.
+    symlinkSync(path.join(dir, "gone"), path.join(dir, "vanished.json"));
+    mkdirSync(path.join(dir, "folder.json"));
+    const out = f.status();
+    expect(out).toMatch(/^warnings +1 undelivered: Newer match\.$/m);
+    expect(out).toMatch(/^local plan +waiting to replay into Kata$/m);
+    expect(out).toMatch(/^unreadable +2 session files could not be read: corrupt\.json, folder\.json$/m);
+    expect(out).not.toContain("vanished");
+    expect(out).not.toContain("secret-token");
+    expect(readFileSync(path.join(dir, "corrupt.json"), "utf8")).toBe("{ secret-token");
   } finally { f.close(); }
 });
 
@@ -1375,6 +1427,55 @@ test("a session started while Kata cannot be run tells the user so in the hook's
   } finally { f.close(); }
 });
 
+// The warning's command is run as the user would paste it, from a plugin folder whose path holds spaces.
+const spacedPlugin = (f: { root: string; env: NodeJS.ProcessEnv }, why: string) => {
+  const plugin = path.join(f.root, "plugin folder", "kata codex");
+  mkdirSync(path.dirname(plugin), { recursive: true });
+  cpSync(path.resolve(import.meta.dir, "../../plugins/codex"), plugin, { recursive: true });
+  const run = spawnSync("sh", [path.join(plugin, "src/run.sh"), "hook"], { cwd: f.root, input: JSON.stringify({ ...E.start(), session_id: "spaced-lead", cwd: f.root }), encoding: "utf8", env: { CODEX_HOME: CONFIGURED_HOME, ...f.env } });
+  const message: string = JSON.parse(run.stdout).systemMessage;
+  expect(message).not.toContain("/kata status");
+  expect(message).toContain(why);
+  expect(message).toEndWith(`For more, run sh '${realpathSync(plugin)}/src/run.sh' status --data '${f.root}'`);
+  const command = message.slice(message.indexOf("For more, run ") + "For more, run ".length);
+  expect(command).toContain(` --data '${f.root}'`);
+  // Run as pasted: no PLUGIN_DATA, and a newer data folder of another install in the Codex home, which must not be picked.
+  const home = path.join(f.root, "codex-home");
+  mkdirSync(path.join(home, "plugins", "data", "kata-codex-other"), { recursive: true });
+  const { PLUGIN_DATA: _dropped, ...pasted } = process.env;
+  const status = spawnSync("sh", ["-c", command], { cwd: f.root, encoding: "utf8", env: { ...pasted, CODEX_HOME: home, KATA_CODEX_EXECUTABLE: f.env.KATA_CODEX_EXECUTABLE } });
+  expect(status.stdout).toMatch(new RegExp(`^state +${f.root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `, "m"));
+  expect(status.stdout).toContain(`kata-codex ${PLUGIN_VERSION}`);
+};
+
+test("the startup warning for a missing contract hook names a status command that runs from a plugin path with spaces", { timeout: 30000 }, () => {
+  const f = planFixture("spaced-hook", false);
+  try {
+    writeFileSync(path.join(f.root, "hook-status"), hookStatus(false, false));
+    spacedPlugin(f, "contract hook is not set up");
+  } finally { f.close(); }
+});
+
+test("the startup warning for an unreachable daemon names a status command that runs from a plugin path with spaces", { timeout: 30000 }, () => {
+  const f = planFixture("spaced-down", false);
+  try {
+    writeFileSync(path.join(f.root, "daemon-down"), "");
+    spacedPlugin(f, "Kata is unreachable");
+  } finally { f.close(); }
+});
+
+test("without PLUGIN_DATA the startup warning's status command names the data folder the hook writes", { timeout: 30000 }, () => {
+  const f = planFixture("unset-data", false);
+  try {
+    writeFileSync(path.join(f.root, "daemon-down"), "");
+    const state = path.join(f.root, "xdg state");
+    f.env.PLUGIN_DATA = "";
+    f.env.XDG_STATE_HOME = state;
+    const result = f.run(E.start());
+    expect(JSON.parse(result.stdout).systemMessage).toEndWith(` status --data '${path.join(state, "kata-codex")}'`);
+  } finally { f.close(); }
+});
+
 test("a saved state that is not valid is moved aside, not overwritten, and the session starts again", { timeout: 30000 }, () => {
   const f = planFixture("corrupt-lead", false);
   try {
@@ -1473,6 +1574,23 @@ test("the update_plan notice stays quiet when a trusted project's own config ena
     rmSync(path.join(f.root, ".codex"), { recursive: true });
     expect(notice(sub, "pc-4")).toContain(`update_plan is not enabled in ${userConfig};`);
   } finally { f.close(); }
+});
+
+test("a trust example inside a multiline string of the user config does not trust the project", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "kata-codex-layers-"));
+  try {
+    mkdirSync(path.join(dir, ".codex"));
+    mkdirSync(path.join(dir, "home"));
+    gitRepo(dir);
+    const env = { CODEX_HOME: path.join(dir, "home") }, user = path.join(dir, "home", "config.toml");
+    writeFileSync(path.join(dir, ".codex", "config.toml"), "[tools.update_plan]\nenabled = true\n");
+    for (const q of ['"""', "'''"]) {
+      writeFileSync(user, `developer_instructions = ${q}\n${trusting(dir)}${q}\n`);
+      expect(await updatePlanEnabled(env, dir)).toEqual({ enabled: "no", file: user });
+    }
+    writeFileSync(user, trusting(dir));
+    expect(await updatePlanEnabled(env, dir)).toEqual({ enabled: "yes", file: path.join(dir, ".codex", "config.toml") });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a project config that enables update_plan reads as yes and one that cannot be read as unknown", async () => {
@@ -1650,7 +1768,8 @@ test("Codex's project trust is exact: a trusted parent does not trust a project,
     const treeLayer = layer(tree, on);
     writeFileSync(user, 'model = "x"\n');
     expect(await updatePlanEnabled(env, tree)).toEqual({ enabled: "no", file: user });
-    writeFileSync(user, trusting(main));
+    // Git writes the physical main path into the worktree's pointer (a tmp folder can be an alias, as /tmp is on macOS), so the entry names the physical path.
+    writeFileSync(user, trusting(realpathSync(main)));
     expect(await updatePlanEnabled(env, tree)).toEqual({ enabled: "yes", file: treeLayer });
     // A worktree of a repository whose git folder lives apart (`--separate-git-dir`, its `.git` a file): the main checkout's file is read to find it.
     const apart = path.join(dir, "apart"), apartTree = path.join(dir, "apart-tree");
@@ -1661,7 +1780,7 @@ test("Codex's project trust is exact: a trusted parent does not trust a project,
     inApart("worktree", "add", "-q", apartTree);
     const apartLayer = layer(apartTree, on);
     expect((await updatePlanEnabled(env, apartTree)).enabled).toBe("no");
-    writeFileSync(user, trusting(apart));
+    writeFileSync(user, trusting(realpathSync(apart)));
     expect(await updatePlanEnabled(env, apartTree)).toEqual({ enabled: "yes", file: apartLayer });
     // The main checkout's `.git` file may name its git folder through a link: Codex follows it.
     const viaLink = path.join(dir, "via-link"), viaLinkTree = path.join(dir, "via-link-tree");
@@ -1673,7 +1792,7 @@ test("Codex's project trust is exact: a trusted parent does not trust a project,
     symlinkSync(path.join(viaLink, ".gitdata"), path.join(viaLink, "gitlink"));
     writeFileSync(path.join(viaLink, ".git"), "gitdir: gitlink\n");
     const viaLinkLayer = layer(viaLinkTree, on);
-    writeFileSync(user, trusting(viaLink));
+    writeFileSync(user, trusting(realpathSync(viaLink)));
     expect(await updatePlanEnabled(env, viaLinkTree)).toEqual({ enabled: "yes", file: viaLinkLayer });
     // A `.git` folder without a HEAD is no project root: the outer repository is, and the layers run down from it.
     const outer = path.join(dir, "outer"), inner = path.join(outer, "app");
@@ -1688,7 +1807,7 @@ test("Codex's project trust is exact: a trusted parent does not trust a project,
     mkdirSync(linked);
     symlinkSync(path.join(tree, ".git"), path.join(linked, ".git"));
     layer(linked, on);
-    writeFileSync(user, trusting(main));
+    writeFileSync(user, trusting(realpathSync(main)));
     expect((await updatePlanEnabled(env, linked)).enabled).toBe("no");
     // A checkout that only claims to be a worktree of it is not.
     const fake = path.join(dir, "fake");
@@ -1696,6 +1815,29 @@ test("Codex's project trust is exact: a trusted parent does not trust a project,
     writeFileSync(path.join(fake, ".git"), `gitdir: ${path.join(main, ".git")}\n`);
     layer(fake, on);
     expect((await updatePlanEnabled(env, fake)).enabled).toBe("no");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the plugin's own exact-path match: an alias spelling of the main checkout trusts nothing (this pins the plugin, not Codex)", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "kata-codex-trust-alias-"));
+  try {
+    const env = { CODEX_HOME: path.join(dir, "home") };
+    mkdirSync(env.CODEX_HOME);
+    const user = path.join(env.CODEX_HOME, "config.toml");
+    const main = path.join(dir, "main"), tree = path.join(dir, "tree");
+    mkdirSync(main);
+    const git = (...args: string[]) => expect(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: main, encoding: "utf8" }).status).toBe(0);
+    git("init", "-q");
+    git("commit", "-q", "--allow-empty", "-m", "x");
+    git("worktree", "add", "-q", tree);
+    mkdirSync(path.join(tree, ".codex"));
+    writeFileSync(path.join(tree, ".codex", "config.toml"), "[tools.update_plan]\nenabled = true\n");
+    const alias = path.join(dir, "main-alias");
+    symlinkSync(main, alias);
+    writeFileSync(user, trusting(alias));
+    expect(await updatePlanEnabled(env, tree)).toEqual({ enabled: "no", file: user });
+    writeFileSync(user, trusting(realpathSync(main)));
+    expect((await updatePlanEnabled(env, tree)).enabled).toBe("yes");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -9,6 +9,48 @@ const configPath = (env: NodeJS.ProcessEnv = process.env) => path.join(codexHome
 
 // A TOML header's table name with its quotes and spaces dropped: `tools . "update_plan"` is `tools.update_plan`.
 const tableOf = (header: string) => header.replace(/["'\s]/g, "");
+// A table header line: a key path (bare, "quoted" or 'quoted' keys joined by dots) in one or two brackets, then at most a comment.
+const KEY = `(?:[A-Za-z0-9_-]+|"[^"]*"|'[^']*')`;
+const HEADER = new RegExp(`^\\[\\[?\\s*(${KEY}(?:\\s*\\.\\s*${KEY})*)\\s*\\]\\]?\\s*(?:#.*)?$`);
+// What is still open at the end of a line: a multiline string's delimiter, and how many brackets deep a value is (a multiline array).
+type Open = { string?: '"""' | "'''"; depth: number };
+// Steps `open` over `line`. Single-line strings and comments are stepped over so their quotes and brackets do not count.
+function scanLine(line: string, open: Open): void {
+  for (let i = 0; i < line.length;) {
+    if (open.string) {
+      if (open.string === '"""' && line[i] === "\\") i += 2;
+      else if (line.startsWith(open.string, i)) {
+        // Up to two quotes may end the string's content right before its delimiter: the run's last three quotes close it.
+        let run = 3;
+        while (run < 5 && line[i + run] === open.string[0]) run++;
+        open.string = undefined;
+        i += run;
+      }
+      else i++;
+      continue;
+    }
+    const c = line[i];
+    if (c === "#") break;
+    if (line.startsWith('"""', i) || line.startsWith("'''", i)) { open.string = line.slice(i, i + 3) as '"""' | "'''"; i += 3; }
+    else if (c === '"' || c === "'") {
+      for (i++; i < line.length && line[i] !== c; i++) if (c === '"' && line[i] === "\\") i++;
+      i++;
+    } else {
+      if (c === "[") open.depth++;
+      else if (c === "]" && open.depth > 0) open.depth--;
+      i++;
+    }
+  }
+}
+// The lines of a TOML text outside multiline strings and arrays: a line that opens one is kept (its key and value start are real), its other lines are dropped.
+function* settingLines(text: string): Generator<string> {
+  const open: Open = { depth: 0 };
+  for (const raw of text.split(/\r?\n/)) {
+    const inside = open.string !== undefined || open.depth > 0;
+    scanLine(raw, open);
+    if (!inside) yield raw;
+  }
+}
 const flag = (text: string) => /^\s*(true|false)\b/.exec(text)?.[1];
 
 // Whether `[tools.update_plan] enabled = true` is set in Codex's config.toml text. Only a line scan, so it never edits or fully parses TOML:
@@ -17,10 +59,10 @@ const flag = (text: string) => /^\s*(true|false)\b/.exec(text)?.[1];
 export type Setting = "true" | "false" | "unknown" | "unset";
 function scanSetting(text: string): Setting {
   let table = "", found: boolean | undefined, elsewhere = false;
-  for (const raw of text.split(/\r?\n/)) {
+  for (const raw of settingLines(text)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const header = /^\[\[?([^\]]+)\]\]?/.exec(line);
+    const header = HEADER.exec(line);
     if (header) {
       table = tableOf(header[1]!);
       if (table !== "tools.update_plan" && table.includes("update_plan")) elsewhere = true;
@@ -110,12 +152,12 @@ function projectTrust(text: string): Map<string, string> {
   const level = new Map<string, string>();
   const quoted = '(?:"([^"]+)"|\'([^\']+)\')';
   let table: string | undefined, inProjects = false;
-  for (const raw of text.split(/\r?\n/)) {
+  for (const raw of settingLines(text)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const header = new RegExp(`^\\[\\s*projects\\s*\\.\\s*${quoted}\\s*\\]`).exec(line);
+    const header = new RegExp(`^\\[\\s*projects\\s*\\.\\s*${quoted}\\s*\\]\\s*(?:#.*)?$`).exec(line);
     if (header) { table = header[1] ?? header[2]; inProjects = false; continue; }
-    if (line.startsWith("[")) { table = undefined; inProjects = /^\[\s*projects\s*\]/.test(line); continue; }
+    if (HEADER.test(line)) { table = undefined; inProjects = /^\[\s*projects\s*\]/.test(line); continue; }
     const set = (folder: string | undefined, value: string | undefined) => { if (folder && value) level.set(folder, value); };
     if (table !== undefined) { set(table, /^trust_level\s*=\s*["']([a-z_]+)["']/.exec(line)?.[1]); continue; }
     const dotted = new RegExp(`^(?:projects\\s*\\.\\s*)?${quoted}\\s*\\.\\s*trust_level\\s*=\\s*["']([a-z_]+)["']`).exec(line);
