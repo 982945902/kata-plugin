@@ -10,11 +10,24 @@
   - The lead's SessionStart of a new conversation reads `kata agent-hook status antigravity` and decides each feature on its own: Kata's hook keeps what it supplies, the plugin supplies what it does not (the contract also next to a hook installed with `--contract=false`), and where Kata's answer is unknown or the hook is outdated nobody does and the first plan step says so.
   - The contract goes in once per conversation. The plugin never ends attention: the Kata launcher's `EXIT` trap does, and on a `--conversation` resume, which fires no SessionStart, the launcher also starts it. A subagent's conversation gets neither.
 
+#### Plans
+
+- A `kata claim` of another issue after the plan has had `task.md` items now tells the lead, at its next invocation, that the session still adds items under the plan parent: it names both refs and says that a fresh session which claims the new issue before its first `task.md` puts new items there. The line comes once per claimed issue; a repeat claim of the parent and a failed claim stay quiet, and the items already in the plan stay where they are. With `KATA_REF` set, a claim of another issue gets one line saying `KATA_REF` fixes the plan parent and to set it to the new issue in a new session. Thanks to @salmonumbrella ([#459](https://github.com/Dangerboi/kata-plugin/issues/459)).
+
 ### Changed
 
 #### Status
 
 - A Kata hook installed with `--contract=false` is reported at the first plan step as `attention only (user) — set KATA_ANTIGRAVITY_CONTRACT=on, or run kata agent-hook install antigravity` (or `(project)`).
+
+### Fixed
+
+#### Plans
+
+- A `kata claim` that failed no longer adopts its issue as the plan parent or drops an existing assignment expiry. When Antigravity's result carries no exit code, the plugin takes a claim as made only when Kata's own success line for that issue (`OK claim <id>`, `<id> assigned to <actor>`, `<id> already assigned to <actor> (no-op)`, or the `--json` issue) is in the output; an `ERR claim` line (a conflict, an invalid TTL, an unavailable daemon) leaves the assignment, its expiry and the plan binding alone, and one refused claim in a command no longer hides another claim in it that succeeded. Thanks to @salmonumbrella ([#460](https://github.com/Dangerboi/kata-plugin/issues/460)).
+- A plan whose parent was named explicitly (`KATA_REF`, a claim, or an init `ref`) and is closed refuses new plain tasks from `task.md` instead of writing them under it. The refusal says to reopen the parent (`kata reopen <ref>`) if the work belongs there, or to start a new session and claim the new issue first; the closed parent stays closed. Thanks to @salmonumbrella ([#453](https://github.com/Dangerboi/kata-plugin/issues/453)).
+- An Antigravity conversation resumed in another folder keeps the plan's qualified parent when `KATA_REF` is still the short id it was started with, instead of looking that id up in the new folder's project and losing the plan. Thanks to @salmonumbrella ([#467](https://github.com/Dangerboi/kata-plugin/issues/467)).
+  - The lead is told which qualified parent the session kept and to set `KATA_REF` to it, and, where the plugin writes the session attention, the attention and the `/todo ref` check name that parent too; a resume in another folder of the same project, a ref that names another issue, or a qualified one, still works as before.
 
 ## [0.7.0] - 2026-12-16
 

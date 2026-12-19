@@ -3,7 +3,7 @@ import { EVIDENCE, heldMessage, itemTicket, NEEDS_REVIEW, PROOF_MIN, WONTFIX_MIN
 import { LEAVE_OPEN } from "./delegate-text";
 import { type Status } from "./status";
 import { LIMITS } from "./limits";
-import { projectOf } from "./refs";
+import { projectOf, shortIdOf } from "./refs";
 // What the model is told of Kata's evidence: the `<kind>:<value>` forms of the types it supplies, and the close flags that take them,
 // the test form first, the rest as alternatives, the limited ones last.
 const EVIDENCE_FORMS = EVIDENCE.filter(e => e.hint).map(e => `${e.kind}:${e.hint}${e.note ? ` (${e.note})` : ""}`).join(", ");
@@ -209,7 +209,7 @@ export const CLAIM_SHAPE = "alone or with only `&&` commands after it";
 
 // The Kata lines a todo result carries after the list: what the plugin did in Kata for the call. One kind per sentence; `ref` is the
 // issue (a ticket's own ref for an item naming one), `content` the task's text.
-export type ClaimWhy = "fixed" | "unread" | "folder" | "kept" | "refused" | "pending";
+export type ClaimWhy = "fixed" | "unread" | "folder" | "kept" | "refused" | "outage" | "pending";
 export type TodoNotice =
 	| { kind: "closed"; ref: string; content: string }
 	| { kind: "ticket-open"; ref: string; content: string }
@@ -246,6 +246,7 @@ function claimReason(n: Extract<TodoNotice, { kind: "claim" }>): string | undefi
 		case "unread": return `the plugin reads \`kata claim\` only when it runs ${CLAIM_SHAPE}`;
 		case "folder": return "the plugin did not know the folder the claim ran in (a `cd` it cannot follow)";
 		case "refused": return `the plugin could not adopt it: ${(n.reason ?? "Kata refused").replace(/\.+$/, "")}`;
+		case "outage": return "Kata could not be reached to look the issue up";
 		case "pending": return "the plugin had not finished looking it up, and a claim sets the parent only of the session's first plan";
 	}
 }
@@ -261,9 +262,18 @@ function claimLine(n: Extract<TodoNotice, { kind: "claim" }>): string {
 export function unboundClaimLine(n: Extract<TodoNotice, { kind: "claim" }>, wording: ToolWording): string | undefined {
 	if (!wording.bind) return undefined;
 	// A claim Kata or the plugin refused is not retried bare: only a bind that names the issue could change that.
-	const fix = n.why === "refused" ? "Bind it with `todo init` and `ref` only if it is yours" : `Bind it with ${wording.bind(n.ref)}`;
+	// An outage is not retried: the claim is not the plan parent, and binding it once Kata answers is the model's call.
+	const fix = n.why === "refused" ? "Bind it with `todo init` and `ref` only if it is yours" : n.why === "outage" ? `Once Kata answers, bind it with ${wording.bind(n.ref)} before the first plan write, if new ${wording.advice.tasks} should go under it` : `Bind it with ${wording.bind(n.ref)}`;
 	return `Kata: ${n.ref} is not the plan parent${n.parent ? `, which stays ${n.parent}` : ""}: ${claimReason(n)}. ${fix}.`;
 }
+
+// The line for a successful claim of `claimed` that the plan, which has had items, does not move to: new items still go under `parent`.
+export const keptClaimLine = (claimed: string, parent: string, w: ToolWording) =>
+	`Kata: claimed ${claimed}. This session still adds ${w.advice.tasks} under ${parent}. Start a fresh session and claim ${claimed} before the first ${w.tool} to put new ${w.advice.tasks} there.`;
+
+// The same for a claim made while KATA_REF fixes the plan parent.
+export const fixedClaimLine = (claimed: string, parent: string, w: ToolWording) =>
+	`Kata: claimed ${claimed}, but KATA_REF fixes the plan parent to ${parent}. Set KATA_REF to ${claimed} (or unset it and claim ${claimed}) in a new session before the first ${w.tool} to put new ${w.advice.tasks} there.`;
 
 export const LOOKALIKES_NAMED = 3;
 const LOOKALIKE_TITLE_MAX = 80;
@@ -303,6 +313,7 @@ export const markerRemovedLine = (name: string, title: string, ref: string) => `
 export const markerLocalLine = (name: string, title: string) => `Kata: subagent ${name} has a "Kata task: ${title}" line, but the plan is local (Kata was unreachable when it was made), so no item was made and it runs untracked.`;
 export const markerTakenLine = (name: string, title: string, ref: string) => `Kata: subagent ${name}'s "Kata task: ${title}" names ${ref}, which another agent already works or holds, so it ran untracked with ${ref} as context.`;
 export const markerWaitingLine = (name: string, title: string, ref: string, pr?: string) => `Kata: subagent ${name}'s "Kata task: ${title}" names ${ref}, which is done and waits on ${pr ? `the merge of ${pr}` : "its PR"}, so it ran untracked with ${ref} as context. For new work, plan it as an item of its own.`;
+export const markerParentClosedLine = (name: string, title: string, parent: string, advice: string) => `Kata: subagent ${name}'s "Kata task: ${title}" made no item and it ran untracked, because ${parent} is closed. ${advice}`;
 export const markerClosedLine = (name: string, title: string, ref: string) => `Kata: subagent ${name}'s "Kata task: ${title}" names ${ref}, which is closed, so it ran untracked with ${ref} as context. To work it again, reopen it (\`kata reopen ${ref}\`) and name it in the prompt.`;
 // A held close the plugin dropped because the item has other open children, which no agent of the run closes: the note on the item and the lead's line.
 export const heldStuckNote = (ref: string, others: readonly string[]) => `The close held for ${ref} was dropped: ${others.join(", ")} ${others.length === 1 ? "is" : "are"} still open and no agent of the run closes ${others.length === 1 ? "it" : "them"}, so the held close would wait for good. ${ref} stays open and needs review: close ${others.length === 1 ? "that child" : "those children"}, then close ${ref}.`;
@@ -509,6 +520,7 @@ export const INIT_REF_AND_WORKSPACE = "init takes ref or workspace, not both: re
 export const WORKSPACE_NEEDS_KATA = "Kata is unreachable, so the plan is kept locally and has no project yet; workspace needs Kata. Nothing changed.";
 export const noKataTomlLine = (folder: string) => `${folder} has no .kata.toml naming a Kata project (looked for up to its git root), so nothing changed. Run kata init there, or leave workspace out.`;
 export const explicitParentKeepsLine = (parent: string, project: string) => `The plan's parent ${parent} was named explicitly, so workspace does not replace it and nothing changed. To plan in ${project}, name an issue there as the parent instead.`;
+export const keptQualifiedParentLine = (parent: string, workspace: string) => `This session now runs outside ${workspace}, but KATA_REF is the short id ${shortIdOf(parent)}, which could name another project's issue there. The plan stays on ${parent}. Set KATA_REF=${parent} to keep it there.`;
 export const closeDroppedLine = (ref: string, reason: string) => `Kata: the close held for ${ref} was dropped because ${reason}. The item stays open.`;
 export const initDelegatedLine = (refs: string[]) => `init refused: ${refs.length} ${refs.length === 1 ? "task is" : "tasks are"} delegated (${refs.join(", ")}). Wait for ${refs.length === 1 ? "it" : "them"}, or append instead.`;
 export const leavesOutHeldLine = (held: { status: Status; content: string; holder?: string }[], wording: ToolWording) => `The new list leaves out tasks another session started, so nothing changed:\n${held.map(t => `- ${MARK[t.status]} ${t.content} (session ${t.holder})`).join("\n")}\nIf that session crashed or was killed, take them over first (${wording.takeOverFirst}), or keep them in the list.`;
@@ -523,6 +535,13 @@ export const BLANK_NAMES = "Task and phase names must not be blank.";
 export const WORKSPACE_TICKETS_ONLY = "workspace places the plan's parent issue, and a plan of only ticket items has none, so nothing changed. Leave workspace out.";
 export const workspaceLeavesOpenLine = (project: string, parent: string, left: { status: Status; content: string }[]) => `init with workspace makes a new plan in ${project}, and the open tasks of ${parent} would stay in ${projectOf(parent)}, so nothing changed:\n${left.map(t => `- ${MARK[t.status]} ${t.content}`).join("\n")}\nTo close them there as replaced, call init again with replace: true.`;
 export const refConflictLine = (ref: unknown, target: string) => `Kata init ref ${ref} conflicts with the explicit binding ${target}; neither plan was replaced.`;
+// What to do for new work when the plan's parent is closed.
+const closedParentNewWork = (wording: ToolWording, fromEnv: boolean) => fromEnv
+	? "KATA_REF fixes the plan parent, so a claim does not move it: set KATA_REF to the new issue, or unset it, and start a new session before the first plan write."
+	: `start a new session and bind its issue first${wording.bind ? ` (${wording.bind("<ref>")})` : ""}, before the first plan write.`;
+export const closedParentLine = (parent: string, wording: ToolWording, fromEnv = false) => `${parent} is the plan's parent and it is closed, so no task was created. If the work belongs there, reopen it (\`kata reopen ${parent}\`) and repeat the call. For new work, ${closedParentNewWork(wording, fromEnv)}`;
+// The advice after a spawn's `Kata task:` line met a closed parent; the line before it says what happened.
+export const spawnParentClosedAdvice = (parent: string, wording: ToolWording, fromEnv = false) => `If the work belongs in ${parent}, reopen it (\`kata reopen ${parent}\`) and spawn the subagent again. Otherwise: ${closedParentNewWork(wording, fromEnv)}`;
 export const noPlanYetLine = (wording: ToolWording) => `No todo plan yet. ${wording.planFirst}`;
 export const ambiguousLocalLine = (content: string) => `Ambiguous local task "${content}"; no task was appended.`;
 export const IDENTITY_CHANGED = "Kata agent identity changed; use this worker's own extension context.";

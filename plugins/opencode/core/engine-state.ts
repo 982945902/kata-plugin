@@ -14,7 +14,7 @@ import { confirmationRequiredNeutralLine, type TodoNotice } from "./wording";
 // A shell `kata claim` the lead ran: `workspace` is the folder it resolved in (undefined when unknown), `proven` whether the plugin read it as able to set
 // the parent, `hadPlan` whether the plan had already had a task or ticket item when it ran, and `outcome` what its adoption found once it ran: the
 // plan had a parent it keeps, or the issue could not be adopted (`reason`). `failed`: the command failed, so it is kept for a delegate's adoption only and never told.
-export type ClaimNote = { ref: string; workspace?: string; proven: boolean; failed?: true; hadPlan: boolean; outcome?: "kept" | "refused"; reason?: string };
+export type ClaimNote = { ref: string; workspace?: string; proven: boolean; failed?: true; hadPlan: boolean; told?: true; qualifying?: true; outage?: true; outcome?: "kept" | "refused"; reason?: string };
 
 // The Kata step of a bind that Kata refused (see `bind`): run again by `retryKata`.
 export type PendingKata = { run: (job: Job) => Promise<void> };
@@ -40,6 +40,8 @@ export type SessionState = {
 	// The assigned issue's title, read once per ref for the own-issue refusal.
 	assignedTitle?: { ref: string; title: string };
 	requestedRef?: string;
+	// The Kata project the session's folder resolves to, read at bind only while KATA_REF is a short id (see `explicitParent`).
+	cwdProject?: string;
 	plan: Plan;
 	// Items that name an existing ticket. They live in the session's snapshot, not in Kata: the ticket can sit under any parent or
 	// project, and several items may name one ticket.
@@ -89,6 +91,7 @@ export type Memory = {
 	namedParentTold: boolean;
 	// Issues the lead's shell `kata claim` named that may not be the plan parent, until a todo result says so.
 	claimNotes: Map<string, ClaimNote>;
+	// Keyed by `toldKey`: a claim is told once per outcome, so a refusal that follows an outage line is told too.
 	toldClaims: Set<string>;
 	// The session has planned: its plan has held a task or ticket item (open, closed or since removed). Saved in the snapshot, so a resume or a fork keeps it.
 	planned: boolean;
@@ -150,3 +153,5 @@ export class ChildrenHeld extends ClosePending {}
 
 // What `kata list --limit 1`, the one question the engine asks to learn whether Kata answers and whether a folder has a project, came to.
 export type Asked = { kind: "ok" } | { kind: "unbound"; refusal: Record<string, unknown> } | { kind: "down"; error: unknown } | { kind: "other"; error: unknown };
+
+export const toldKey = (ref: string, why: string): string => `${why}\0${ref}`;

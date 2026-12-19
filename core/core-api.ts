@@ -77,6 +77,8 @@ export interface SessionApi {
 	agentHooks(ctx: HostContext, harness: string): Promise<AgentHooks>;
 	// One session-attention call for the configured ref (`KATA_REF`), made the way Kata's own hook makes it (`kata agent-hook attention-native <harness> <mode>`), for a host whose plugin writes
 	// that attention in place of Kata's hook outside the core's attention (see `NativeAttention`). "skipped": no ref is configured; "failed": the call failed or timed out, which is logged.
+	// The ref the session's attention goes to from its folder: the qualified parent a short `KATA_REF` was kept on, else `KATA_REF`; none when none is configured.
+	attendedRef(ctx: HostContext): string | undefined;
 	nativeAttention(ctx: HostContext, mode: "start" | "end", call: NativeAttention): Promise<"done" | "skipped" | "failed">;
 	start(ctx: HostContext, begin?: StartOptions): Promise<Lead | undefined>;
 	// The lead's session is about to be left for another one and the host emits no shutdown for it (omp's `session_before_switch` of a `/new` or `/resume`): its automatic parents get the audit of a session's end,
@@ -129,6 +131,10 @@ export interface ToolsApi {
 	// The one-time line for a claim the lead's shell ran that did not become the plan parent, for a host whose lead may never call todo: why, and how to bind it. Taken like a todo
 	// result's claim line, which then skips it. Undefined when there is none, the host has no way to bind, or the plugin is still looking the claim up.
 	unboundClaim(ctx: HostContext): string | undefined;
+	// The one-time line for a proven claim of another issue than the plan parent, which the plan keeps because it has had items: names both, and says a fresh session that claims it first puts new items there.
+	// For a host whose hook process ends before the next todo result, so the line must come with the claim's own result. Undefined when none is owed; told once per claimed ref, across processes.
+	// `deadline`: when the host must answer (epoch ms); the wait for a bare claim's pin ends by it.
+	keptClaim(ctx: HostContext, deadline?: number): Promise<string | undefined>;
 	// A tool is about to run: the text that refuses it for putting a Kata ref into the repository, or undefined. Not `todo.listRefusal`, which checks a change of the host's own list.
 	refGuard(ctx: HostContext, call: GuardCall, also?: MoreRefs): Promise<string | undefined>;
 	refs(ctx: HostContext): Known;

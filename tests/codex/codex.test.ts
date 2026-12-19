@@ -262,7 +262,7 @@ esac
   if (seed) {
     const claim = { tool_use_id: "seed-claim", tool_input: { command: "kata claim demo#par1" } };
     run(E.bashPre(claim));
-    run(E.bashPost({ ...claim, tool_response: "OK claim ok\n" }));
+    run(E.bashPost({ ...claim, tool_response: "OK claim par1\n" }));
   }
   const spawn = (id: string, taskName: string) => run(E.spawnPre({ tool_use_id: id, tool_input: { task_name: taskName, message: "gAAAAA…" } }));
   // The child's rollout, first line as Codex writes it, and its SubagentStart.
@@ -723,6 +723,25 @@ test("With KATA_CODEX_CONTRACT on, the attention the plugin started is ended at 
     f.run(E.end());
     expect(attentionCalls(f.root).map(call => call.split(" ")[4])).toEqual(["start", "start", "end"]);
   } finally { f.close(); }
+});
+
+test("With KATA_CODEX_CONTRACT on, a session resumed in another project's folder with a short KATA_REF starts and ends its attention on the qualified parent it kept", () => {
+  const f = planFixture("kept-lead");
+  const other = mkdtempSync(path.join(os.tmpdir(), "kata-codex-other-"));
+  try {
+    writeFileSync(path.join(other, ".kata.toml"), 'version = 1\n[project]\nname = "elsewhere"\n');
+    writeFileSync(path.join(f.root, "hook-status"), hookStatus(false, false));
+    Object.assign(f.env, { KATA_CODEX_CONTRACT: "on", KATA_REF: "par1" });
+    delete f.env.KATA_SESSION_ID;
+    f.run(E.start());
+    f.run(E.end());
+    rmSync(path.join(f.root, "attention"));
+    const there = (event: Record<string, unknown>) => hook(f.root, f.env, { ...event, session_id: "kept-lead", cwd: other });
+    there(E.start());
+    there(E.end());
+    const refs = attentionCalls(f.root).map(call => call.match(/--ref (\S+)/)![1]);
+    expect(refs).toEqual(["demo#par1", "demo#par1"]);
+  } finally { f.close(); rmSync(other, { recursive: true, force: true }); }
 });
 
 test("With KATA_CODEX_CONTRACT on, an inherited KATA_SESSION_ID is the attention generation, and no KATA_REF writes no attention", () => {
@@ -1273,10 +1292,43 @@ test.concurrent("a lead's claim whose Kata never answers still lets the hook pro
   const f = planFixture("exit-lead", false), kata = stuckKata(f);
   try {
     const call = { tool_use_id: "exec-claim", tool_input: { command: "kata claim demo#par1" } };
-    const result = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.bashPost({ ...call, tool_response: "OK claim ok\n" }), session_id: "exit-lead", cwd: f.root }).done;
+    const result = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.bashPost({ ...call, tool_response: "OK claim par1\n" }), session_id: "exit-lead", cwd: f.root }).done;
     expect(kata.kataCalls().length).toBeGreaterThan(0);
     expect(result.status).toBe(0);
     expect(existsSync(sessionLock(f, "exit-lead"))).toBe(false);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a result with three piped bare claims on a slow Kata waits once for their refs and answers within the hook's budget", { timeout: 60000 }, async () => {
+  const f = planFixture("pin-budget-lead", false), kata = kataWrapper(f.root, { target: path.join(f.root, "kata"), name: "slowpin" });
+  kata.slow(4000, ["show"]);
+  try {
+    const command = "kata claim par1 | tail -1; kata claim par2 | tail -1; kata claim par3 | tail -1";
+    const result = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.bashPost({ tool_use_id: "pin-budget", tool_input: { command }, tool_response: "OK claim par1\nOK claim par2\nOK claim par3\n" }), session_id: "pin-budget-lead", cwd: f.root }).done;
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain(OUT_OF_TIME);
+    expect(existsSync(sessionLock(f, "pin-budget-lead"))).toBe(false);
+  } finally { kata.reset(); f.close(); }
+});
+
+test.concurrent("a seeded lead's bare claim on a stuck Kata answers before the hook's deadline: the result wait, the idle wait and the kept claim's pin wait share it", { timeout: 60000 }, async () => {
+  const f = planFixture("pin-kept-lead", true), kata = stuckKata(f);
+  try {
+    const result = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.bashPost({ tool_use_id: "pin-kept", tool_input: { command: "kata claim par9" }, tool_response: "OK claim par9\n" }), session_id: "pin-kept-lead", cwd: f.root }).done;
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain(OUT_OF_TIME);
+    expect(existsSync(sessionLock(f, "pin-kept-lead"))).toBe(false);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a result with an adopting claim and a bare claim on a stuck Kata answers before the hook's deadline", { timeout: 60000 }, async () => {
+  const f = planFixture("adopt-pin-lead", true), kata = stuckKata(f);
+  try {
+    const command = "kata claim demo#par9; kata claim par8 | tail -1";
+    const result = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.bashPost({ tool_use_id: "adopt-pin", tool_input: { command }, tool_response: "OK claim demo#par9\nOK claim par8\n" }), session_id: "adopt-pin-lead", cwd: f.root }).done;
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain(OUT_OF_TIME);
+    expect(existsSync(sessionLock(f, "adopt-pin-lead"))).toBe(false);
   } finally { kata.releaseCalls(); f.close(); }
 });
 
@@ -1999,4 +2051,85 @@ test("a report that the whole SessionEnd bound could not post stays saved for th
     f.run(E.prompt({ prompt: "Go on" }));
     expect(f.log().join("\n")).toMatch(/comment demo#par1[^]*alpha printed/);
   } finally { f.close(); }
+});
+
+// A second claim made after the plan has its first step.
+async function claimedTwice(session: string, { wrapMs = 0, fixed = false }: { wrapMs?: number; fixed?: boolean } = {}) {
+  const root = real.cwd, data = path.join(real.scratch, `plugin-${session}`);
+  const slowed = kataWrapper(real.scratch, { target: real.binary, name: `slow-${session}` });
+  if (wrapMs) slowed.slow(wrapMs);
+  const env: NodeJS.ProcessEnv = { ...real.env, PLUGIN_DATA: data, KATA_CODEX_EXECUTABLE: wrapMs ? slowed.path : real.binary };
+  const run = (event: Record<string, unknown>) => hook(root, env, { ...event, session_id: session, cwd: root });
+  const issue = async (title: string) => `codextest#${/OK create (\w+)/.exec((await real.run(["create", `${title} ${session}`, "--agent", "--idempotency-key", `${session}-${title}`], root, undefined, env)).stdout)![1]}`;
+  const [first, second] = [await issue("First"), await issue("Second")];
+  let n = 0;
+  const claim = async (ref: string, answer?: string, bare = false) => {
+    const claimed = await real.run(["claim", ref], root, undefined, env);
+    expect(claimed.code).toBe(0);
+    const call = { tool_use_id: `exec-claim-${++n}`, tool_input: { command: `kata claim ${bare ? ref.split("#")[1] : ref}` } };
+    run(E.bashPre(call));
+    return contextOf(run(E.bashPost({ ...call, tool_response: answer ?? claimed.stdout })).stdout);
+  };
+  const plan = (...steps: string[]) => {
+    const call = { tool_input: { plan: steps.map(step => ({ step, status: "pending" })) }, tool_use_id: `exec-plan-${++n}` };
+    run(E.planPre(call));
+    return contextOf(run(E.planPost(call)).stdout);
+  };
+  const children = async (ref: string) => (await real.run(["show", ref, "--agent"], root, undefined, env)).stdout;
+  if (fixed) env.KATA_REF = first;
+  run(E.start());
+  return { first, second, claim, plan, children, run, env, root };
+}
+
+test("Codex says where new steps go when a second claim keeps the first plan parent, once, before the next plan write", { timeout: 90000 }, async () => {
+  const s = await claimedTwice("keep-parent");
+  expect(await s.claim(s.first)).not.toContain("still adds steps");
+  expect(s.plan(`Step under first`)).toContain(s.first);
+  const told = await s.claim(s.second);
+  expect(told).toContain(s.first);
+  expect(told).toContain(s.second);
+  expect(told).toContain("update_plan");
+  expect(told).toContain("fresh session");
+  // The steps stay where they are, and the notice is not repeated.
+  const next = s.plan("Step under first", `Step added later`);
+  expect(next).not.toContain("still adds steps");
+  expect(next).not.toContain(`${s.second} is not the plan parent`);
+  expect(await s.claim(s.second)).not.toContain("still adds steps");
+  expect(await s.children(s.second)).not.toContain("Step added later");
+});
+
+test("Codex stays quiet about a repeat claim of the plan parent and about a second claim that failed", { timeout: 90000 }, async () => {
+  const s = await claimedTwice("quiet-claims");
+  await s.claim(s.first);
+  s.plan("Step under first");
+  expect(await s.claim(s.first)).not.toContain("still adds steps");
+  expect(await s.claim(s.second, `ERR claim conflict: ${s.second} is claimed by someone else\n`)).not.toContain("still adds steps");
+  expect(s.plan("Step under first", "Step added later")).not.toContain(s.second);
+});
+
+test("Codex tells a repeat claim of a kept second issue once even when Kata is slow, across hook processes", { timeout: 120000 }, async () => {
+  const s = await claimedTwice("slow-kept", { wrapMs: 400 });
+  await s.claim(s.first);
+  s.plan("Step under first");
+  expect(await s.claim(s.second)).toContain("still adds");
+  expect(await s.claim(s.second)).not.toContain("still adds");
+});
+
+test("Codex says KATA_REF keeps the plan parent when a second issue is claimed, once", { timeout: 90000 }, async () => {
+  const s = await claimedTwice("fixed-ref", { fixed: true });
+  s.plan("Step under first");
+  const told = await s.claim(s.second);
+  expect(told).toContain("KATA_REF");
+  expect(told).toContain(s.first);
+  expect(told).toContain(s.second);
+  expect(await s.claim(s.second)).not.toContain("KATA_REF");
+});
+
+test("Codex tells a kept claim of a bare id once, under its qualified ref, when Kata is slow to qualify it", { timeout: 120000 }, async () => {
+  const s = await claimedTwice("slow-bare", { wrapMs: 1200 });
+  await s.claim(s.first);
+  s.plan("Step under first");
+  const told = await s.claim(s.second, undefined, true);
+  if (told) expect(told).toContain(s.second);
+  expect(await s.claim(s.second)).not.toContain("still adds");
 });
