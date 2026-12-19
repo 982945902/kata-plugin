@@ -8,6 +8,7 @@ import { savedSnapshot } from "../core/saved-state";
 import { fixFor } from "../core/session-status";
 import { executableSettingOf } from "../core/settings";
 import { PLUGIN_VERSION } from "../core/version";
+import { END_ATTEMPTS, END_KEEP_MS, manualEnd, owedEnds, pendingNotices } from "./attention-record";
 import { codexHome, updatePlanEnabled } from "./codex-config";
 import { dataRoot, lastHook, sessionStore, settings } from "./codex-runtime";
 
@@ -78,6 +79,16 @@ async function kataRow(): Promise<string> {
   } catch (error) { return row("kata", `unknown — ${(error instanceof Error ? error.message : String(error)).trim().split("\n")[0]}`); }
 }
 
+// The session attention ends the plugin still owes Kata (an end that failed or was cut off), whichever folder their session ran in, each with the command that ends it by hand.
+async function endRows(root: string): Promise<string[]> {
+  const ends = (await owedEnds(root)).map(({ session, entry }) => {
+    const last = entry.ending!.attempts >= END_ATTEMPTS || Date.now() - entry.ending!.at > END_KEEP_MS;
+    return row("pending end", `${entry.ref} (session ${session}, ${entry.ending!.attempts} of ${END_ATTEMPTS} attempts, session ended ${age(Date.now() - entry.ending!.at)} ago) — ${last ? "dropped at the next lead SessionStart" : "retried at a later SessionStart"}; to end it now: ${manualEnd(entry, session, settings.host)}`);
+  });
+  const notices = (await pendingNotices(root)).map(({ text }) => row("attention notice", `${text.replace(/\s+/g, " ")} (told at the next lead SessionStart)`));
+  return [...ends, ...notices];
+}
+
 const hookRow = (name: string, hook: AgentHook | undefined) => row(name, hook ? hookText(hook, settings.host) : "unknown");
 
 export async function status(args: string[] = []): Promise<string> {
@@ -97,6 +108,7 @@ export async function status(args: string[] = []): Promise<string> {
     row("update_plan", plan.enabled === "yes" ? `yes (${plan.file})` : plan.enabled === "no" ? `no — set [tools.update_plan] enabled = true in ${plan.file} and restart Codex` : `unknown — ${plan.file} can't be read, or a profile or -c may set it`),
     row("state", `${root} (${(await sessionStore(root).sessions()).length} session files)`),
     ...await sessionRows(root),
+    ...await endRows(root),
     row("last hook", last ? `${last.event} ${age(Date.now() - last.at)} ago` : "hooks never ran — trust them in /hooks and check that bun is on PATH"),
   ].join("\n");
 }
