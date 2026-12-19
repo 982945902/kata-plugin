@@ -223,17 +223,21 @@ function planFixture(session: string, seed = true, titles = ["Count the files", 
   const fake = path.join(root, "kata");
   const child = (id: string, title: string) => `{"short_id":"${id}","qualified_id":"demo#${id}","uid":"u-${id}","title":"${title}","status":"open","metadata":{"todo.phase":"Tasks"},"labels":[],"revision":1}`;
   // The teammate an assignment writes is what `show` of that item then reports.
-  const item = (id: string, title: string) => `  "show demo#${id}"*) printf '{"issue":{"short_id":"${id}","qualified_id":"demo#${id}","uid":"u-${id}","title":"${title}","status":"open","owner":"codex-builder","metadata":{"todo.phase":"Tasks","teammate":"%s"},"labels":[],"revision":2},"children":[],"labels":[]}\\n' "$(cat "${root}/teammate-${id}" 2>/dev/null)" ;;`;
+  const item = (id: string, title: string) => `  "show demo#${id}"*) printf '{"issue":{"short_id":"${id}","qualified_id":"demo#${id}","uid":"u-${id}","title":"${title}","status":"open","owner":"codex-builder","metadata":{"todo.phase":"Tasks","teammate":"%s"%s},"labels":[],"revision":2},"children":[],"labels":[]}\\n' "$(cat "${root}/teammate-${id}" 2>/dev/null)" "$(sub=$(cat "${root}/subagent-${id}" 2>/dev/null); [ -z "$sub" ] || printf ',"codex.subagent_id":"%s"' "$sub")" ;;`;
   writeFileSync(fake, `#!/bin/sh
 echo "$@" >> "${root}/log"
 [ ! -f "${root}/daemon-down" ] || { printf '%s\\n' '{"error":{"kind":"daemon_unavailable","code":"daemon_unavailable","message":"selected daemon is unavailable while connecting","exit_code":7}}' >&2; exit 7; }
 [ ! -f "${root}/fail-show" ] || [ "$1" != show ] || { echo 'error: boom' >&2; exit 1; }
+[ ! -f "${root}/fail-comment" ] || [ "$1" != comment ] || { echo 'error: boom' >&2; exit 1; }
 [ ! -f "${root}/slow-show" ] || [ "$1" != show ] || { n=0; while [ -f "${root}/slow-show" ] && [ $n -lt 80 ]; do sleep 0.1; n=$((n+1)); done; }
 [ ! -f "${root}/slow-ticket" ] || [ "$1 $2" != "show demo#zz77" ] || { n=0; while [ -f "${root}/slow-ticket" ] && [ $n -lt 80 ]; do sleep 0.1; n=$((n+1)); done; }
 [ ! -f "${root}/brief-show" ] || [ "$1" != show ] || sleep 0.7
+[ ! -f "${root}/show-delay" ] || [ "$1" != show ] || sleep "$(cat "${root}/show-delay")"
 # demo#zz99 does not exist.
 [ "$1 $2" = "show demo#zz99" ] && { echo 'error: issue demo#zz99 not found' >&2; exit 4; }
 [ "$1 $2 $4" = "meta set teammate" ] && printf '%s' "$5" > "${root}/teammate-\${3#demo#}"
+[ "$1 $2 $4" = "meta set codex.subagent_id" ] && { for last in "$@"; do :; done; printf '%s' "$last" > "${root}/subagent-\${3#demo#}"; }
+[ "$1 $2 $4" = "meta unset codex.subagent_id" ] && rm -f "${root}/subagent-\${3#demo#}"
 case "$1 $2" in
 ${item("ab12", titles[0])}
 ${item("cd34", titles[1])}
@@ -268,17 +272,22 @@ esac
   }
   const spawn = (id: string, taskName: string) => run(E.spawnPre({ tool_use_id: id, tool_input: { task_name: taskName, message: "gAAAAA…" } }));
   // The child's rollout, first line as Codex writes it, and its SubagentStart.
-  const start = (agentId: string, agentPath?: string) => {
+  // The rollout names the child and the lead, as Codex's does; `parent` overrides the lead's id.
+  const rollout = (agentId: string, agentPath: string, parent = session) => {
     const transcript = path.join(root, `rollout-${agentId}.jsonl`);
-    if (agentPath) writeFileSync(transcript, `${rolloutLine(agentPath)}\n`);
-    return run(E.subStart({ transcript_path: transcript, agent_id: agentId, agent_type: "default" }));
+    writeFileSync(transcript, `${rolloutLine(agentPath, { id: agentId, parent })}\n`);
+    return transcript;
+  };
+  const start = (agentId: string, agentPath?: string, turn?: string) => {
+    const transcript = agentPath ? rollout(agentId, agentPath) : path.join(root, `rollout-${agentId}.jsonl`);
+    return run(E.subStart({ transcript_path: transcript, agent_id: agentId, agent_type: "default", ...turn ? { turn_id: turn } : {} }));
   };
   const stateFile = path.join(root, "session", `${session}.json`);
   const state = () => JSON.parse(readFileSync(stateFile, "utf8"));
   // What the fake Kata was asked, and the teammate an item's assignment set.
   const log = () => readFileSync(path.join(root, "log"), "utf8").split("\n").filter(Boolean);
   const teammate = (id: string) => readFileSync(path.join(root, `teammate-${id}`), "utf8");
-  return { root, env, run, idle, due, spawn, start, stateFile, state, log, teammate, close: () => settleAndRemove(root) };
+  return { root, env, run, idle, due, spawn, start, rollout, stateFile, state, log, teammate, close: () => settleAndRemove(root) };
 }
 
 test("Codex binds two same-type children by rollout agent_path and records their exit", { timeout: 20000 }, () => {
@@ -1024,7 +1033,7 @@ test("Codex's subagent holds its assignment from SubagentStart and hears it agai
     expect(contextOf(f.start("child-a", "/root/demo_ab12").stdout)).toContain("demo#ab12");
     expect(f.run(E.prompt({ agent_id: "child-a", prompt: "Go on" })).stdout).toBe("");
     expect(f.run(E.prompt({ agent_id: "child-a", prompt: "Go on" })).stdout).toBe("");
-    expect(contextOf(f.run(E.subStart({ agent_id: "child-a", transcript_path: path.join(f.root, "rollout-child-a.jsonl") })).stdout)).toContain("demo#ab12");
+    expect(contextOf(f.run(E.subStart({ agent_id: "child-a", turn_id: "turn-restarted", transcript_path: path.join(f.root, "rollout-child-a.jsonl") })).stdout)).toContain("demo#ab12");
   } finally { f.close(); }
 });
 
@@ -1330,7 +1339,9 @@ function stuckKata(f: { root: string }) {
 }
 const OUT_OF_TIME = "ran out of time";
 // A guarded tool the hook could not judge in its time is refused; which sentence says so depends on whether the lock wait or the deadline ended first.
-const REFUSED_UNJUDGED = /Kata hook (ran out of time|unavailable)/;
+const RAN_OUT = /Kata hook ran out of time or failed at its (?<stage>[a-z ]+) step after \d+ ms/;
+const LOCK_HELD = /Kata hook could not run: another Kata hook held this session's lock for \d+ ms/;
+const REFUSED_UNJUDGED = new RegExp(`${RAN_OUT.source}|${LOCK_HELD.source}`);
 const sessionLock = (f: { root: string }, session: string) => `${path.join(f.root, "session", `${session}.json`)}.lock`;
 
 test.concurrent("a Stop with work pending ends at the hook's deadline and keeps what it changed, however slow Kata is", { timeout: 60000 }, async () => {
@@ -1443,7 +1454,8 @@ test.concurrent("a guarded tool is refused at the deadline when the hook's own w
     expect(spawnSync("mkfifo", [file]).status).toBe(0);
     const guarded = await startHook(bounded(f.env), { ...E.childBashPre({ agent_id: "child-a", tool_input: { command: "kata list" } }), session_id: "stall-lead", cwd: f.root }).done;
     expect(guarded.status).toBe(0);
-    expect(JSON.parse(guarded.stdout).hookSpecificOutput).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringMatching(REFUSED_UNJUDGED) });
+    expect(JSON.parse(guarded.stdout).hookSpecificOutput).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringMatching(RAN_OUT) });
+    expect(RAN_OUT.exec(JSON.parse(guarded.stdout).hookSpecificOutput.permissionDecisionReason)?.groups?.stage).toBe("load");
     expect(existsSync(sessionLock(f, "stall-lead"))).toBe(false);
   } finally { f.close(); }
 });
@@ -1466,17 +1478,690 @@ test.concurrent("a reset SessionStart that is cut off still leaves the rules and
   } finally { holder?.child.kill("SIGKILL"); await holder?.done; kata.releaseCalls(); f.close(); }
 });
 
-test.concurrent("a hook that cannot get the session lock in its budget says what it skipped, and refuses a guarded tool", { timeout: 60000 }, async () => {
+test.concurrent("a hook that cannot get the session lock in its budget says what it skipped, and refuses a guarded tool by naming the lock", { timeout: 60000 }, async () => {
   const f = planFixture("locked-lead"), kata = stuckKata(f);
   // A holder that is alive and stopped keeps the lock for good: it can neither finish nor give it up at its own deadline.
   const holder = await lockHolder(f, kata, "locked-lead");
   try {
     const lead = { session_id: "locked-lead", cwd: f.root };
-    const [skipped, guarded] = await Promise.all([startHook(bounded(f.env), { ...POLLED, ...lead }).done, startHook(bounded(f.env), { ...E.bashPre({ tool_input: { command: "kata list" } }), ...lead }).done]);
+    const other = { session_id: "other-lead", cwd: f.root };
+    const guardedBash = { ...E.bashPre({ tool_input: { command: "true" } }) };
+    const [skipped, guarded, control] = await Promise.all([startHook(bounded(f.env), { ...POLLED, ...lead }).done, startHook(bounded(f.env), { ...guardedBash, ...lead }).done, startHook(bounded(f.env), { ...guardedBash, ...other }).done]);
     expect(skipped.status).toBe(0);
     expect(skipped.stderr.trim().split("\n")).toEqual([expect.stringMatching(/^kata-codex: skipped the PostToolUse hook for Bash: another hook kept the session state locked/)]);
-    expect(JSON.parse(guarded.stdout).hookSpecificOutput).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("Kata hook unavailable") });
+    const reason = JSON.parse(guarded.stdout).hookSpecificOutput.permissionDecisionReason;
+    expect(JSON.parse(guarded.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(reason).toMatch(LOCK_HELD);
+    // The wait ran for the lock's share of the budget, and the answer says how long; no command, path or exception text is in it.
+    expect(Number(/for (\d+) ms/.exec(reason)![1])).toBeGreaterThanOrEqual(LOCK_WAIT_MS - 1500);
+    expect(reason).not.toContain("Timed out");
+    expect(reason).not.toContain("locked-lead");
+    // The raw error is on stderr only.
+    expect(guarded.stderr).toContain("Timed out acquiring the state lock");
+    // Another session in the same data folder is not held up by it.
+    expect(control.stdout).not.toContain("deny");
+    // Once the holder is gone, the same call goes through.
+    holder.child.kill("SIGKILL");
+    await holder.done;
+    const retry = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: path.join(f.root, "kata") }), { ...guardedBash, ...lead }).done;
+    expect(retry.stdout).not.toContain("deny");
   } finally { holder.child.kill("SIGKILL"); await holder.done; kata.releaseCalls(); f.close(); }
+});
+
+const spawnCall = (name: string, taskName = "demo_ab12") => E.spawnPre({ tool_use_id: name, tool_input: { task_name: taskName, message: "gAAAAA…" } });
+const RESERVE_DENIED = /^Kata could not reserve the item; .*retry the spawn\./;
+
+test.concurrent("a spawn that names an item is denied while another hook holds the session lock, and a retry once it is free reserves the item", { timeout: 60000 }, async () => {
+  const f = planFixture("spawn-locked-lead"), kata = stuckKata(f);
+  const holder = await lockHolder(f, kata, "spawn-locked-lead");
+  try {
+    const denied = await startHook(bounded(f.env), { ...spawnCall("call-a"), session_id: "spawn-locked-lead", cwd: f.root }).done;
+    expect(denied.status).toBe(0);
+    const output = JSON.parse(denied.stdout).hookSpecificOutput;
+    expect(output.permissionDecision).toBe("deny");
+    expect(output.permissionDecisionReason).toMatch(RESERVE_DENIED);
+    expect(output.permissionDecisionReason).toMatch(/lock for \d+ ms/);
+    holder.child.kill("SIGKILL");
+    await holder.done;
+    expect(f.spawn("call-a", "demo_ab12").stdout).toBe("");
+    expect(f.state().pending).toEqual([expect.objectContaining({ call: "/root/demo_ab12" })]);
+  } finally { holder.child.kill("SIGKILL"); await holder.done; kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a spawn that names an item is denied when the hook runs out of time before it could reserve", { timeout: 60000 }, async () => {
+  const f = planFixture("spawn-stall-lead");
+  try {
+    const file = path.join(f.root, "session", "spawn-stall-lead.json");
+    rmSync(file);
+    expect(spawnSync("mkfifo", [file]).status).toBe(0);
+    const denied = await startHook(bounded(f.env), { ...spawnCall("call-a"), session_id: "spawn-stall-lead", cwd: f.root }).done;
+    expect(JSON.parse(denied.stdout).hookSpecificOutput).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringMatching(RESERVE_DENIED) });
+    expect(JSON.parse(denied.stdout).hookSpecificOutput.permissionDecisionReason).toMatch(RAN_OUT);
+  } finally { f.close(); }
+});
+
+// A child whose SubagentStart found the lock held for the hook's whole wait.
+async function missedStart(f: ReturnType<typeof planFixture>, kata: ReturnType<typeof stuckKata>, session: string, children: [id: string, transcript: string][]) {
+  const holder = await lockHolder(f, kata, session);
+  try {
+    const hooks = await Promise.all(children.map(([agentId, transcript]) => startHook(bounded(f.env), { ...E.subStart({ transcript_path: transcript, agent_id: agentId, agent_type: "default" }), session_id: session, cwd: f.root }).done));
+    for (const missed of hooks) expect(missed.stderr).toContain("skipped the SubagentStart hook");
+  } finally { holder.child.kill("SIGKILL"); await holder.done; }
+  for (const [agentId] of children) expect(f.state().delegates.some((record: any) => record.id === agentId)).toBe(false);
+}
+const record = (f: ReturnType<typeof planFixture>, id: string) => f.state().delegates.find((r: any) => r.id === id);
+
+test.concurrent("a child whose start was missed is bound to its reserved item at its next event, and its report reaches that item", { timeout: 90000 }, async () => {
+  const f = planFixture("missed-start-lead"), kata = stuckKata(f);
+  try {
+    f.spawn("call-a", "demo_ab12");
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    await missedStart(f, kata, "missed-start-lead", [["child-a", transcript]]);
+    // The spawn's reservation is still waiting for the child, and the recovery takes it.
+    expect(f.state().pending).toEqual([expect.objectContaining({ call: "/root/demo_ab12" })]);
+    const next = f.run(E.childBashPre({ agent_id: "child-a", transcript_path: transcript, tool_input: { command: "kata list" } }));
+    expect(record(f, "child-a")).toMatchObject({ state: "assigned", planRef: "demo#ab12" });
+    expect(JSON.parse(next.stdout).hookSpecificOutput.updatedInput.command).toContain(`--teammate '${f.teammate("ab12")}'`);
+    const before = f.log().length;
+    f.run(E.subStop({ agent_id: "child-a", agent_transcript_path: transcript, last_assistant_message: "Counted 3 files." }));
+    expect(f.log().slice(before).some(line => line.startsWith("show demo#ab12 "))).toBe(true);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a child whose start was missed and whose reservation is gone gets the item its task_name names", { timeout: 90000 }, async () => {
+  const f = planFixture("missed-nores-lead"), kata = stuckKata(f);
+  try {
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    await missedStart(f, kata, "missed-nores-lead", [["child-a", transcript]]);
+    expect(f.state().pending ?? []).toEqual([]);
+    f.run(E.childBashPre({ agent_id: "child-a", transcript_path: transcript, tool_input: { command: "kata list" } }));
+    expect(record(f, "child-a")).toMatchObject({ state: "assigned", planRef: "demo#ab12" });
+    expect(f.teammate("ab12")).toBe(record(f, "child-a").teammate);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a child whose start was missed and whose rollout does not prove its binding runs untracked, and the lead is told", { timeout: 120000 }, async () => {
+  const f = planFixture("missed-unproved-lead"), kata = stuckKata(f);
+  try {
+    f.spawn("call-a", "demo_ab12");
+    // One rollout names another session as the parent, the other a grandchild's path.
+    const foreign = f.rollout("child-a", "/root/demo_ab12", "another-session");
+    const nested = f.rollout("child-b", "/root/demo_ab12/demo_cd34");
+    await missedStart(f, kata, "missed-unproved-lead", [["child-a", foreign], ["child-b", nested]]);
+    f.run(E.childBashPre({ agent_id: "child-a", transcript_path: foreign, tool_input: { command: "kata list" } }));
+    f.run(E.childBashPre({ agent_id: "child-b", transcript_path: nested, tool_input: { command: "kata list" } }));
+    for (const id of ["child-a", "child-b"]) expect(record(f, id)).toMatchObject({ state: "untracked" });
+    expect(record(f, "child-a").planRef).toBeUndefined();
+    // The reservation stays for the child that is the spawn's own.
+    expect(f.state().pending).toEqual([expect.objectContaining({ call: "/root/demo_ab12" })]);
+    const lead = JSON.parse(f.idle(E.prompt({ prompt: "Continue" })).stdout);
+    expect(lead.systemMessage).toContain("child-a");
+    expect(lead.systemMessage).toContain("child-b");
+    expect(lead.systemMessage).toContain("untracked");
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a SubagentStop that cannot get the lock keeps its report, and the session's next hook posts it once and removes the file", { timeout: 90000 }, async () => {
+  const f = planFixture("missed-stop-lead"), kata = stuckKata(f);
+  try {
+    f.spawn("call-a", "demo_ab12");
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    f.run(E.subStart({ transcript_path: transcript, agent_id: "child-a", agent_type: "default" }));
+    f.run(E.childBashPre({ agent_id: "child-a", transcript_path: transcript, tool_input: { command: "kata list" } }));
+    const stop = E.subStop({ agent_id: "child-a", agent_transcript_path: transcript, last_assistant_message: "Counted 3 files." });
+    const holder = await lockHolder(f, kata, "missed-stop-lead");
+    try {
+      const missed = await startHook(bounded(f.env), { ...stop, session_id: "missed-stop-lead", cwd: f.root }).done;
+      expect(missed.stderr).toContain("report is kept");
+    } finally { holder.child.kill("SIGKILL"); await holder.done; }
+    const dir = path.join(f.root, "session", "missed-stop-lead.missed");
+    expect(readdirSync(dir)).toHaveLength(1);
+    // The stop was not seen: the child's record still runs.
+    expect(record(f, "child-a")).toMatchObject({ state: "assigned" });
+    expect(record(f, "child-a").exited).toBeUndefined();
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(readdirSync(dir)).toHaveLength(0);
+    // The child ran a tool and closed nothing: its report is posted and the item is handed back, as for any stop.
+    expect(record(f, "child-a")).toMatchObject({ state: "handed-back", exited: "ended", report: "Counted 3 files." });
+    // The stop that was replayed afterwards changes nothing.
+    f.run(stop);
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(record(f, "child-a")).toMatchObject({ state: "handed-back", exited: "ended", report: "Counted 3 files." });
+    expect(f.state().delegates).toHaveLength(1);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+// Each turn of a subagent has a turn_id of its own; its start and its stop carry the same one.
+const stopOf = (agentId: string, turn: string, report: string) => E.subStop({ agent_id: agentId, turn_id: turn, last_assistant_message: report });
+// How many comments the fake Kata was asked to post with `text` in their body (a body runs over several lines of its log).
+const commentsWith = (f: ReturnType<typeof planFixture>, text: string) => f.log().join("\n").split(/^comment /m).filter(call => call.includes(text));
+
+test("a second turn of an untracked child that started again posts its second report, once, and a replay of either turn changes nothing", { timeout: 60000 }, () => {
+  const f = planFixture("resumed-report-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    const first = f.state().delegates.find((r: any) => r.id === "child-a");
+    // The same turn's start again resumes nothing.
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    expect(f.state().delegates.find((r: any) => r.id === "child-a").followUp).toBeUndefined();
+    // A new turn resumes the record under the same teammate and parent.
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    expect(f.state().delegates.find((r: any) => r.id === "child-a")).toMatchObject({ followUp: true, teammate: first.teammate, reportedOn: first.reportedOn });
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+    // A stop of the same turn that Codex delivers again posts nothing.
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("a child that ended with nothing to resume starts over when it starts again, and its next report is posted", { timeout: 60000 }, () => {
+  const f = planFixture("restarted-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    // No report: the record ends with no issue and no parent comment to resume.
+    f.run(stopOf("child-a", "turn-1", ""));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(f.state().delegates.find((r: any) => r.id === "child-a")).toMatchObject({ state: "recorded" });
+    f.start("child-a", undefined, "turn-2");
+    f.run(stopOf("child-a", "turn-2", "late report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "late report")).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+
+// One hook under a lock another process holds for its whole wait: the hook's result, with the holder gone after.
+async function underLock(f: ReturnType<typeof planFixture>, kata: ReturnType<typeof stuckKata>, session: string, event: Record<string, unknown>) {
+  const holder = await lockHolder(f, kata, session);
+  try { return await startHook(bounded(f.env), { ...event, session_id: session, cwd: f.root }).done; }
+  finally { holder.child.kill("SIGKILL"); await holder.done; }
+}
+const spillDir = (f: ReturnType<typeof planFixture>, session: string) => path.join(f.root, "session", `${session}.missed`);
+const childPre = (agentId: string, transcript: string, turn?: string) => E.childBashPre({ agent_id: agentId, transcript_path: transcript, tool_input: { command: "kata list" }, ...turn ? { turn_id: turn } : {} });
+
+test.concurrent("a finished child whose next start was missed is resumed at its next event, and that turn's stop posts its report", { timeout: 90000 }, async () => {
+  const f = planFixture("missed-turn2-lead"), kata = stuckKata(f);
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    const transcript = f.rollout("child-a", "/root/other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    const missed = await underLock(f, kata, "missed-turn2-lead", E.subStart({ transcript_path: transcript, agent_id: "child-a", turn_id: "turn-2", agent_type: "default" }));
+    expect(missed.stderr).toContain("skipped the SubagentStart hook");
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+    expect(f.state().turns["child-a"]).toMatchObject({ start: "turn-2", starts: ["turn-1", "turn-2"], stops: ["turn-1", "turn-2"] });
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a stop with an empty report that cannot get the lock still lands its exit at the next hook", { timeout: 90000 }, async () => {
+  const f = planFixture("missed-empty-lead"), kata = stuckKata(f);
+  try {
+    f.spawn("call-a", "demo_ab12");
+    f.start("child-a", "/root/demo_ab12", "turn-1");
+    const missed = await underLock(f, kata, "missed-empty-lead", stopOf("child-a", "turn-1", ""));
+    expect(missed.stderr).toContain("report is kept");
+    expect(readdirSync(spillDir(f, "missed-empty-lead"))).toHaveLength(1);
+    expect(record(f, "child-a").exited).toBeUndefined();
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(readdirSync(spillDir(f, "missed-empty-lead"))).toHaveLength(0);
+    // Nothing was done and nothing said: the item goes back, and the record is finished.
+    expect(record(f, "child-a")?.exited ?? "settled").not.toBeUndefined();
+    expect(f.state().turns["child-a"].stops).toEqual(["turn-1"]);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("spilled stops of two turns with the same text are two files, are both taken in, a write in progress is left alone, and a second read posts nothing again", { timeout: 120000 }, async () => {
+  const f = planFixture("missed-two-lead"), kata = stuckKata(f);
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    const holder = await lockHolder(f, kata, "missed-two-lead");
+    try {
+      for (const turn of ["turn-1", "turn-2"]) {
+        const result = await startHook(bounded(f.env), { ...stopOf("child-a", turn, "Same words."), session_id: "missed-two-lead", cwd: f.root }).done;
+        expect(result.stderr).toContain("report is kept");
+      }
+    } finally { holder.child.kill("SIGKILL"); await holder.done; }
+    const dir = spillDir(f, "missed-two-lead");
+    expect(readdirSync(dir).sort()).toEqual(["child-a-turn-1.json", "child-a-turn-2.json"]);
+    writeFileSync(path.join(dir, "child-a-turn-3.json.1234.tmp"), "{ half");
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(readdirSync(dir)).toEqual(["child-a-turn-3.json.1234.tmp"]);
+    expect(f.state().turns["child-a"].stops).toContain("turn-2");
+    const posted = commentsWith(f, "Same words.").length;
+    expect(posted).toBeGreaterThan(0);
+    // A file a cut-off hook left behind after it saved is removed and posts nothing: its name is in the state.
+    const state = f.state();
+    state.spilled = ["child-a-turn-9.json"];
+    writeFileSync(f.stateFile, JSON.stringify(state));
+    writeFileSync(path.join(dir, "child-a-turn-9.json"), JSON.stringify({ agent: "child-a", turn: "turn-9", text: "Never posted." }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "Never posted.")).toHaveLength(0);
+    expect(readdirSync(dir)).toEqual(["child-a-turn-3.json.1234.tmp"]);
+    expect(commentsWith(f, "Same words.")).toHaveLength(posted);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a guarded Bash does not take in a spilled stop or wait for it, and the next prompt does", { timeout: 90000 }, async () => {
+  const f = planFixture("missed-guard-lead"), kata = stuckKata(f);
+  try {
+    f.spawn("call-a", "demo_ab12");
+    f.start("child-a", "/root/demo_ab12", "turn-1");
+    await underLock(f, kata, "missed-guard-lead", stopOf("child-a", "turn-1", "Counted."));
+    const dir = spillDir(f, "missed-guard-lead");
+    const before = f.log().length;
+    f.run(E.bashPre({ tool_input: { command: "true" } }));
+    f.run(E.bashPost({ tool_input: { command: "true" }, tool_response: "" }));
+    expect(readdirSync(dir)).toHaveLength(1);
+    expect(record(f, "child-a").exited).toBeUndefined();
+    expect(f.log().slice(before).some(line => line.startsWith("show demo#ab12 "))).toBe(false);
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(readdirSync(dir)).toHaveLength(0);
+    expect(record(f, "child-a").exited).toBe("ended");
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a spawn cut off after its reservation does not say it could not reserve, and a stage other than load is named", { timeout: 60000 }, async () => {
+  const f = planFixture("spawn-stage-lead"), kata = stuckKata(f);
+  try {
+    const denied = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...spawnCall("call-a"), session_id: "spawn-stage-lead", cwd: f.root }).done;
+    const reason = JSON.parse(denied.stdout).hookSpecificOutput.permissionDecisionReason;
+    expect(reason).toMatch(RESERVE_DENIED);
+    expect(RAN_OUT.exec(reason)?.groups?.stage).toMatch(/^(spawn reserve|session start|inbox)$/);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test("a replayed start of a turn sends the child its assignment again and starts nothing", { timeout: 30000 }, () => {
+  const f = planFixture("replayed-start-lead");
+  try {
+    f.spawn("call-a", "demo_ab12");
+    expect(contextOf(f.start("child-a", "/root/demo_ab12", "turn-1").stdout)).toContain("demo#ab12");
+    const again = f.start("child-a", "/root/demo_ab12", "turn-1");
+    expect(contextOf(again.stdout)).toContain("demo#ab12");
+    expect(f.state().delegates).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("a stop of an earlier turn that arrives during the next turn is ignored", { timeout: 60000 }, () => {
+  const f = planFixture("late-stop-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    expect(record(f, "child-a")).toMatchObject({ followUp: true });
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    expect(record(f, "child-a").exited).toBeUndefined();
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("a finished tracked child that starts again is assigned its item again and posts its next report", { timeout: 60000 }, () => {
+  const f = planFixture("tracked-again-lead");
+  try {
+    f.spawn("call-a", "demo_ab12");
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    f.start("child-a", "/root/demo_ab12", "turn-1");
+    f.run(childPre("child-a", transcript, "turn-1"));
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    expect(record(f, "child-a")).toMatchObject({ state: "handed-back" });
+    f.start("child-a", "/root/demo_ab12", "turn-2");
+    expect(record(f, "child-a")).toMatchObject({ state: "assigned", followUp: true, planRef: "demo#ab12" });
+    f.run(childPre("child-a", transcript, "turn-2"));
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    expect(record(f, "child-a")).toMatchObject({ exited: "ended", report: "second turn report" });
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test.concurrent("a child whose start ran out of time before its item was assigned is assigned at its next event", { timeout: 60000 }, async () => {
+  const f = planFixture("retry-assign-lead"), kata = stuckKata(f);
+  try {
+    f.spawn("call-a", "demo_ab12");
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    const cut = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.subStart({ transcript_path: transcript, agent_id: "child-a", turn_id: "turn-1", agent_type: "default" }), session_id: "retry-assign-lead", cwd: f.root }).done;
+    expect(cut.stderr).toContain(OUT_OF_TIME);
+    expect(record(f, "child-a")).toMatchObject({ state: "started" });
+    kata.releaseCalls();
+    f.run(childPre("child-a", transcript, "turn-1"));
+    expect(record(f, "child-a")).toMatchObject({ state: "assigned", planRef: "demo#ab12" });
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test("a spawn whose input cannot be read is refused like the other guarded tools", { timeout: 30000 }, () => {
+  const f = planFixture("unreadable-spawn-lead");
+  try {
+    const result = spawnSync("sh", ["plugins/codex/src/run.sh", "hook"], { cwd: path.resolve(import.meta.dir, "../.."), input: '{"hook_event_name":"PreToolUse","tool_name":"collaborationspawn_agent","tool_input":{"task_name":', encoding: "utf8", env: { CODEX_HOME: CONFIGURED_HOME, ...f.env } });
+    expect(JSON.parse(result.stdout).hookSpecificOutput).toMatchObject({ permissionDecision: "deny" });
+  } finally { f.close(); }
+});
+
+test.concurrent("with untracked spawns off, a spawn whose name cannot be an item is not refused when the lock is held", { timeout: 60000 }, async () => {
+  const f = planFixture("free-spawn-lead"), kata = stuckKata(f);
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    const free = await underLock(f, kata, "free-spawn-lead", spawnCall("call-a", "scratchwork"));
+    expect(free.stdout).toBe("");
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("with untracked spawns off, a spawn whose name ends in a short id is still refused when the lock is held", { timeout: 60000 }, async () => {
+  const f = planFixture("named-spawn-lead"), kata = stuckKata(f);
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    const named = await underLock(f, kata, "named-spawn-lead", spawnCall("call-b", "demo_ab12"));
+    expect(JSON.parse(named.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+
+test.concurrent("a spilled stop whose hook was cut off while its exit waited on Kata is taken in again, and its report is posted once", { timeout: 90000 }, async () => {
+  const f = planFixture("cut-wake-lead"), kata = stuckKata(f);
+  try {
+    f.spawn("call-a", "demo_ab12");
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    f.start("child-a", "/root/demo_ab12", "turn-1");
+    f.run(childPre("child-a", transcript, "turn-1"));
+    await underLock(f, kata, "cut-wake-lead", E.subStop({ agent_id: "child-a", agent_transcript_path: transcript, turn_id: "turn-1", last_assistant_message: "first turn report" }));
+    expect(readdirSync(spillDir(f, "cut-wake-lead"))).toHaveLength(1);
+    // The next hook takes it in, and Kata stops answering while its exit settles: the hook is cut off.
+    const cut = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.prompt({ prompt: "Continue" }), session_id: "cut-wake-lead", cwd: f.root }).done;
+    expect(cut.stderr).toContain(OUT_OF_TIME);
+    // The file is not marked taken in until its exit went through.
+    expect(f.state().spilled ?? []).toEqual([]);
+    kata.releaseCalls();
+    f.run(E.prompt({ prompt: "Continue" }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    expect(readdirSync(spillDir(f, "cut-wake-lead"))).toHaveLength(0);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("a finished child with nothing to resume whose next start was missed starts over at its next event", { timeout: 90000 }, async () => {
+  const f = planFixture("missed-fresh-lead"), kata = stuckKata(f);
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    const transcript = f.rollout("child-a", "/root/other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.run(stopOf("child-a", "turn-1", ""));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(record(f, "child-a")).toMatchObject({ state: "recorded" });
+    await underLock(f, kata, "missed-fresh-lead", E.subStart({ transcript_path: transcript, agent_id: "child-a", turn_id: "turn-2", agent_type: "default" }));
+    f.run(E.subStop({ agent_id: "child-a", agent_transcript_path: transcript, turn_id: "turn-2", last_assistant_message: "late report" }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "late report")).toHaveLength(1);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test("a stop of turn 1 that reaches the hook after turn 2's start posts its report and does not end turn 2", { timeout: 60000 }, () => {
+  const f = planFixture("race-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    expect(record(f, "child-a").exited).toBeUndefined();
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    const all = f.log().join("\n");
+    expect(all).toContain("first turn report");
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+    expect(f.state().turns["child-a"]).toMatchObject({ start: "turn-2", starts: ["turn-1", "turn-2"], stops: ["turn-1", "turn-2"] });
+  } finally { f.close(); }
+});
+
+test("a spilled stop of turn 1 taken in after turn 2's start holds its report and leaves turn 2 to end by its own stop", { timeout: 60000 }, () => {
+  const f = planFixture("spill-race-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    // Turn 1's stop found the lock held and was spilled; turn 2's start won the lock.
+    const dir = spillDir(f, "spill-race-lead");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "child-a-turn-1.json"), JSON.stringify({ agent: "child-a", turn: "turn-1", text: "first turn report" }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(record(f, "child-a").exited).toBeUndefined();
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    expect(readdirSync(dir)).toHaveLength(0);
+  } finally { f.close(); }
+});
+
+test("a late stop of turn 1 after turn 2 finished posts its report without resuming the record, and a re-delivered stop of turn 2 posts nothing more", { timeout: 60000 }, () => {
+  const f = planFixture("late-older-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(record(f, "child-a")).toMatchObject({ state: "recorded" });
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(record(f, "child-a")).toMatchObject({ state: "recorded" });
+    expect(f.state().turns["child-a"].start).toBe("turn-2");
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    // The late report is posted again by nothing: the same stop twice is one.
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("a late stop of turn 1 after turn 2 ended with no report posts on the plan parent once, and a re-delivered stop posts nothing more", { timeout: 60000 }, () => {
+  const f = planFixture("late-empty-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    f.run(stopOf("child-a", "turn-2", ""));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(record(f, "child-a")).toMatchObject({ state: "recorded" });
+    expect(record(f, "child-a").reportedOn).toBeUndefined();
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    expect(f.log().join("\n")).toMatch(/comment demo#par1[^]*first turn report/);
+    expect(record(f, "child-a").reportedOn).toMatchObject({ ref: "demo#par1" });
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("a late stop of turn 1 with no plan parent to post on is kept, and posted once when the next hook finds one", { timeout: 60000 }, () => {
+  const f = planFixture("late-noparent-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    f.run(stopOf("child-a", "turn-2", ""));
+    expect(record(f, "child-a")).toMatchObject({ state: "recorded" });
+    writeFileSync(path.join(f.root, "fail-show"), "");
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    rmSync(path.join(f.root, "fail-show"));
+    expect(commentsWith(f, "first turn report")).toHaveLength(0);
+    expect(readdirSync(spillDir(f, "late-noparent-lead"))).toHaveLength(1);
+    f.run(E.prompt({ prompt: "Continue" }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    expect(readdirSync(spillDir(f, "late-noparent-lead"))).toHaveLength(0);
+  } finally { f.close(); }
+});
+
+test("a live late stop that cannot post is kept and its hook still saves: a spill it applied first is marked and not applied again", { timeout: 60000 }, () => {
+  const f = planFixture("late-save-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.spawn("call-b", "other_cd34");
+    f.start("child-b", "/root/other_cd34", "turn-1");
+    f.start("child-b", "/root/other_cd34", "turn-2");
+    f.run(stopOf("child-b", "turn-2", ""));
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    const dir = spillDir(f, "late-save-lead");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "child-a-turn-2.json"), JSON.stringify({ agent: "child-a", turn: "turn-2", text: "a's own report" }));
+    writeFileSync(path.join(f.root, "fail-show"), "");
+    f.run(stopOf("child-b", "turn-1", "b's late report"));
+    expect(f.state().turns["child-a"].stops).toEqual(["turn-2"]);
+    expect(f.state().spilled).toEqual(["child-a-turn-2.json"]);
+    expect(readdirSync(dir)).toEqual(["child-b-turn-1.json"]);
+  } finally { f.close(); }
+});
+
+test("a kept stop whose post keeps failing is dropped after 5 failed tries with a notice to the lead, and one that only waits for the plan parent is not counted", { timeout: 120000 }, () => {
+  const f = planFixture("late-bound-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    f.run(stopOf("child-a", "turn-2", ""));
+    f.run(E.prompt({ prompt: "Continue" }));
+    const dir = spillDir(f, "late-bound-lead");
+    // Waiting for a plan parent: any number of tries, none counted.
+    writeFileSync(path.join(f.root, "fail-show"), "");
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    for (let i = 0; i < 6; i++) f.run(E.prompt({ prompt: "Continue" }));
+    expect(readdirSync(dir)).toHaveLength(1);
+    expect(JSON.parse(readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8")).attempts ?? 0).toBe(0);
+    rmSync(path.join(f.root, "fail-show"));
+    // A post that fails is counted.
+    writeFileSync(path.join(f.root, "fail-comment"), "");
+    for (let i = 0; i < 4; i++) f.run(E.prompt({ prompt: "Continue" }));
+    expect(JSON.parse(readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8")).attempts).toBe(4);
+    const last = f.run(E.prompt({ prompt: "Continue" }));
+    expect(last.stdout).toContain("dropped the kept report of subagent");
+    expect(last.stdout).toContain("child-a");
+    expect(readdirSync(dir)).toHaveLength(0);
+  } finally { f.close(); }
+});
+
+test("a live late stop whose post failed is kept as one failed try, and the same stop kept again keeps its first time and tries", { timeout: 60000 }, () => {
+  const f = planFixture("late-count-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    f.spawn("call-a", "other_ab12");
+    f.start("child-a", "/root/other_ab12", "turn-1");
+    f.start("child-a", "/root/other_ab12", "turn-2");
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    const dir = spillDir(f, "late-count-lead");
+    const kept = () => JSON.parse(readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8"));
+    writeFileSync(path.join(f.root, "fail-comment"), "");
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    const first = kept();
+    expect(first.attempts).toBe(1);
+    Bun.sleepSync(20);
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    // The hook takes the kept one in first (one failed try), then its own stop fails again (another).
+    expect(kept()).toMatchObject({ at: first.at, attempts: 3 });
+    // Once Kata takes the comment the kept stop is posted and its file goes.
+    rmSync(path.join(f.root, "fail-comment"));
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    expect(readdirSync(dir)).toHaveLength(0);
+  } finally { f.close(); }
+});
+
+test("a late stop of turn 1 after turn 2 finished on a tracked child comments on its item and leaves the record as it was", { timeout: 60000 }, () => {
+  const f = planFixture("late-tracked-lead");
+  try {
+    f.spawn("call-a", "demo_ab12");
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    f.start("child-a", "/root/demo_ab12", "turn-1");
+    f.run(childPre("child-a", transcript, "turn-1"));
+    f.start("child-a", "/root/demo_ab12", "turn-2");
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    expect(record(f, "child-a")).toMatchObject({ state: "handed-back" });
+    f.run(stopOf("child-a", "turn-1", "first turn report"));
+    expect(record(f, "child-a")).toMatchObject({ state: "handed-back" });
+    expect(f.state().turns["child-a"].start).toBe("turn-2");
+    expect(commentsWith(f, "first turn report")).toHaveLength(1);
+    f.run(stopOf("child-a", "turn-2", "second turn report"));
+    expect(commentsWith(f, "second turn report")).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test.concurrent("a stop cut off at its deadline after it got the lock leaves its report for the next hook", { timeout: 90000 }, async () => {
+  const f = planFixture("cut-stop-lead"), kata = stuckKata(f);
+  try {
+    // Its start was missed and no reservation survives, so the stop reads the plan to decide its item, which Kata does not answer.
+    const transcript = f.rollout("child-a", "/root/demo_ab12");
+    const cut = await startHook(bounded({ ...f.env, KATA_CODEX_EXECUTABLE: kata.path }), { ...E.subStop({ agent_id: "child-a", agent_transcript_path: transcript, turn_id: "turn-1", last_assistant_message: "Counted." }), session_id: "cut-stop-lead", cwd: f.root }).done;
+    expect(cut.stderr).toContain(OUT_OF_TIME);
+    kata.releaseCalls();
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(record(f, "child-a")).toMatchObject({ exited: "ended", report: "Counted.", planRef: "demo#ab12" });
+    expect(readdirSync(spillDir(f, "cut-stop-lead"))).toHaveLength(0);
+  } finally { kata.releaseCalls(); f.close(); }
+});
+
+test.concurrent("ten spawn, start, tool and stop sequences at once under a slow Kata bind each child to its own item or refuse its spawn, and lose no report", { timeout: 170000 }, async () => {
+  const f = planFixture("ten-lead");
+  try {
+    f.env.KATA_CODEX_DELEGATES = "off";
+    writeFileSync(path.join(f.root, "show-delay"), "0.15");
+    const names = ["demo_ab12", "demo_cd34", ...Array.from({ length: 8 }, (_, i) => `other_zz${i}x`)];
+    const lead = { session_id: "ten-lead", cwd: f.root };
+    const one = async (name: string, i: number) => {
+      const id = `child-${i}`, transcript = f.rollout(id, `/root/${name}`);
+      const run = (event: Record<string, unknown>) => startHook(f.env, { ...event, ...lead }).done;
+      const spawned = await run(spawnCall(`call-${i}`, name));
+      if (spawned.stdout.includes('"deny"')) return { id, name, denied: true };
+      await run(E.subStart({ transcript_path: transcript, agent_id: id, agent_type: "default", turn_id: `t-${i}` }));
+      await run(childPre(id, transcript, `t-${i}`));
+      await run(E.subStop({ agent_id: id, agent_transcript_path: transcript, turn_id: `t-${i}`, last_assistant_message: `report ${i}` }));
+      return { id, name, denied: false };
+    };
+    const results = await Promise.all(names.map(one));
+    rmSync(path.join(f.root, "show-delay"));
+    // Whatever the contention cost, the later hooks settle it: a prompt takes in what a stop left, and nothing is waiting afterwards.
+    f.run(E.prompt({ prompt: "Continue" }));
+    f.run(E.prompt({ prompt: "Continue" }));
+    expect(existsSync(spillDir(f, "ten-lead")) ? readdirSync(spillDir(f, "ten-lead")) : []).toEqual([]);
+    for (const { id, name, denied } of results) {
+      if (denied) { expect(record(f, id)).toBeUndefined(); continue; }
+      const r = record(f, id);
+      expect(r, id).toBeDefined();
+      // Each child of an item's name is bound to that item, never to another and never left untracked.
+      if (name === "demo_ab12") expect(r.planRef, id).toBe("demo#ab12");
+      if (name === "demo_cd34") expect(r.planRef, id).toBe("demo#cd34");
+      expect(r.exited, id).toBeDefined();
+    }
+  } finally { f.close(); }
 });
 
 test("a spawn made just before a Stop still binds its child, and one made long before does not", { timeout: 30000 }, () => {
@@ -1658,7 +2343,7 @@ test("a subagent's Kata MCP write is refused when the hook cannot judge it, and 
     mkdirSync(file);
     for (const verb of ["create", "comment", "notify", "close", "claim"]) {
       const denied = JSON.parse(f.run(mcpCall(`mcp__kata__kata_${verb}`, { ref: "demo#ab12" }, { agent_id: "child-a" })).stdout).hookSpecificOutput;
-      expect(denied, verb).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("Kata hook unavailable") });
+      expect(denied, verb).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringMatching(RAN_OUT) });
     }
     expect(f.run(mcpCall("mcp__kata__kata_comment", COMMENT)).stdout).toBe("");
     expect(f.run(mcpCall("mcp__kata__kata_search", { query: "x" }, { agent_id: "child-a" })).stdout).toBe("");
@@ -2024,6 +2709,46 @@ test("an untracked child's final report lands on the plan parent from its own Su
     const before = f.log().length;
     expect(f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "alpha printed" })).status).toBe(0);
     expect(f.log().slice(before).join("\n")).toMatch(/comment demo#par1[^]*alpha printed/);
+  } finally { f.close(); }
+});
+
+test("a tracked child that fired no tool hook still has its first report posted once on its item, then the item rolled back", { timeout: 30000 }, () => {
+  const f = planFixture("quiet-tools-lead");
+  try {
+    expect(f.spawn("call-a", "demo_ab12").status).toBe(0);
+    expect(f.start("child-a", "/root/demo_ab12").status).toBe(0);
+    const before = f.log().length;
+    const stop = () => f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "The screenshot shows a clipped header." }));
+    expect(stop().status).toBe(0);
+    expect(stop().status).toBe(0);
+    const calls = f.log().slice(before).join("\n");
+    expect(calls.split("comment demo#ab12 ").filter(part => part.includes("clipped header"))).toHaveLength(1);
+    expect(calls.indexOf("meta unset demo#ab12 codex.subagent_id")).toBeGreaterThan(calls.indexOf("clipped header"));
+  } finally { f.close(); }
+});
+
+test("a tracked child that ran a shell command still hands its item back with the report, as before", { timeout: 30000 }, () => {
+  const f = planFixture("shell-control-lead");
+  try {
+    expect(f.spawn("call-a", "demo_ab12").status).toBe(0);
+    expect(f.start("child-a", "/root/demo_ab12").status).toBe(0);
+    f.run(E.childBashPre({ agent_id: "child-a", tool_input: { command: "kata list" } }));
+    const before = f.log().length;
+    expect(f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "Counted 3 files." })).status).toBe(0);
+    const calls = f.log().slice(before); 
+    expect(calls.join("\n").split("comment demo#ab12 ").filter(part => part.includes("Counted 3 files."))).toHaveLength(1);
+    expect(calls.some(line => line.startsWith("label add demo#ab12 needs-review"))).toBe(true);
+  } finally { f.close(); }
+});
+
+test("a tracked child that fired no tool hook and returned no text leaves no comment", { timeout: 30000 }, () => {
+  const f = planFixture("empty-stop-lead");
+  try {
+    expect(f.spawn("call-a", "demo_ab12").status).toBe(0);
+    expect(f.start("child-a", "/root/demo_ab12").status).toBe(0);
+    const before = f.log().length;
+    expect(f.run(E.subStop({ agent_id: "child-a", last_assistant_message: "  " })).status).toBe(0);
+    expect(f.log().slice(before).some(line => line.startsWith("comment "))).toBe(false);
   } finally { f.close(); }
 });
 

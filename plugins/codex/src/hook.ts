@@ -1,4 +1,4 @@
-import { GUARDED_TOOLS, MCP_WRITES, assistantMessage, codexSpawnText, SPAWN_PHASE, trackFreeSpawns, PLAN_UPDATED, bindsOrCloses, atDeadline, dataRoot, hookLeft, hookSignal, notes, sessionStore, outgoing, recordHook, settings, withCore, type CodexEvent, type CodexState } from "./codex-runtime";
+import { noteTurn, GUARDED_TOOLS, mayNameItem, elapsedMs, inStage, progress, recovery, spillStop, MCP_WRITES, assistantMessage, codexSpawnText, SPAWN_PHASE, trackFreeSpawns, PLAN_UPDATED, bindsOrCloses, atDeadline, dataRoot, hookLeft, hookSignal, notes, sessionStore, outgoing, recordHook, settings, withCore, type CodexEvent, type CodexState } from "./codex-runtime";
 import { LEAD_RECIPIENT, PLAN_CLEARED, type Ledger } from "../core/session-ledger";
 import { LockTimeout } from "../core/file-session";
 import { updatePlanEnabled } from "./codex-config";
@@ -35,6 +35,7 @@ const STATUS_COMMAND = `sh ${quote(path.join(path.resolve(import.meta.dir, "..")
 const rootId = String(event.session_id || "unknown");
 const asObject = (value: unknown): Record<string, any> => value && typeof value === "object" ? value as Record<string, any> : {};
 const agentId = typeof event.agent_id === "string" && event.agent_id ? event.agent_id : undefined;
+const turnId = typeof event.turn_id === "string" && event.turn_id ? event.turn_id : undefined;
 
 const specific = (hookEventName: string, fields: Record<string, unknown> = {}) => ({ hookSpecificOutput: { hookEventName, ...fields } });
 // The one output this hook prints, written at its end so the lead's warnings can join it.
@@ -51,18 +52,58 @@ const render = (answer: Record<string, unknown> | undefined): string | undefined
 const inputOf = asObject(event.tool_input);
 // A lead spawn's child is `/root/<task_name>` (Codex's AgentPath::ROOT).
 const leadSpawnPath = (taskName: string) => `/root/${taskName}`;
-// The child's own rollout exists when SubagentStart runs; its first line names the spawn that made it. Unreadable: no path, and the child is untracked.
-async function rolloutAgentPath(file: unknown): Promise<string | undefined> {
+// The child's own rollout exists when SubagentStart runs; its first line (`session_meta`) names the spawn that made it, the child's own id and its parent's. Unreadable: nothing, and the child is untracked.
+type RolloutMeta = { id?: string; parent?: string; path?: string; sessionMeta: boolean };
+async function rolloutMeta(file: unknown): Promise<RolloutMeta | undefined> {
   if (typeof file !== "string" || !file) return undefined;
   const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
   try {
     for await (const line of lines) {
-      const path = JSON.parse(line)?.payload?.source?.subagent?.thread_spawn?.agent_path;
-      return typeof path === "string" && path ? path : undefined;
+      const first = JSON.parse(line), payload = first?.payload;
+      const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
+      return { sessionMeta: first?.type === "session_meta", id: text(payload?.id), parent: text(payload?.parent_thread_id), path: text(payload?.source?.subagent?.thread_spawn?.agent_path) };
     }
   } catch { /* unreadable */ } finally { lines.close(); }
   return undefined;
 }
+// The plan item a spawn's task_name names, as the text its child starts with: the item's ref, a `Kata task:` line for a name that names none (unless untracked spawns are off), or empty when Kata
+// could not give the plan or the child gets no item. Undefined when reading the plan failed. `startsChild`: the spawn's own hook, which tells the core a child starts.
+async function spawnTextFor(root: KataCore, ctx: HostContext, taskName: string, startsChild: boolean): Promise<string | undefined> {
+  // A plan Kata could not give is not an empty one: a name that matches no item of it may still be one, so the spawn makes no item and runs untracked.
+  try {
+    const plan = (await root.todo.apply(ctx, "view", {}, { quiet: true }))?.view;
+    const known = !!plan && "phases" in plan && !plan.local && (await root.session.beforePrompt(ctx, { contract: false, inbox: false })).sections.plan !== undefined;
+    const matches = (plan && "phases" in plan ? plan.phases : []).flatMap((phase: any) => phase.tasks || []).some((item: any) => typeof item.ref === "string" && item.ref.replace(/[^a-z0-9]/g, "_") === taskName);
+    // A name that names no item becomes a `Kata task:` line, which the core turns into an item of that title when the child starts.
+    const text = known ? matches ? codexSpawnText(taskName) : trackFreeSpawns() ? `Kata task: ${taskName}` : "" : "";
+    if (startsChild) await root.tools.call(ctx, { startsChild: true });
+    return text;
+  } catch { return undefined; }
+}
+// A child whose SubagentStart never ran (the lock wait ran out) is bound at its next event, from its own rollout: the first line must name this child (`id`), this session (`parent_thread_id`) and a
+// path of exactly `/root/<task_name>`, the lead's own spawn. Its text is the spawn's reservation when one survives, else what the spawn would have reserved. A binding that cannot be proved
+// leaves an untracked record, whose report goes on the plan parent, and the lead is told.
+const CHILD_PATH = /^\/root\/[^/]+$/;
+// The text of the spawn that made a child, when its rollout proves it (the child, this session, `/root/<task_name>`): the spawn's reservation when one survives, else what the spawn would have reserved.
+async function provenText(root: KataCore, lead: () => HostContext, agentId: string, rollout: string | undefined): Promise<string | undefined> {
+  const meta = await rolloutMeta(rollout);
+  const path = meta?.path;
+  if (!meta?.sessionMeta || meta.id !== agentId || meta.parent !== rootId || !path || !CHILD_PATH.test(path)) return undefined;
+  const text = root.delegates.spawnText(path) ?? await spawnTextFor(root, lead(), path.slice("/root/".length), false) ?? "";
+  root.delegates.release(path);
+  return text;
+}
+async function recoverChild(root: KataCore, lead: () => HostContext, agentId: string, rollout: string | undefined): Promise<void> {
+  const text = await provenText(root, lead, agentId, rollout);
+  if (text === undefined) {
+    await root.delegates.start({ id: agentId, sessionId: agentId, leadSessionId: rootId, text: "", itemPhase: SPAWN_PHASE, untracked: true });
+    lead().ui?.notify?.(`Kata could not tell which plan item Codex subagent ${agentId} was spawned for: its start was missed and its rollout does not show it. It is recorded as untracked and its report goes on the plan parent.`, "warning");
+    return;
+  }
+  await root.delegates.start({ id: agentId, sessionId: agentId, leadSessionId: rootId, text, itemPhase: SPAWN_PHASE, untracked: false });
+}
+recovery.child = recoverChild;
+recovery.text = provenText;
 const planOf = (value: unknown): NativePhase[] | undefined => {
   if (!Array.isArray(value) || value.some(item => !item || typeof item.step !== "string" || !["pending", "in_progress", "completed"].includes(item.status))) return undefined;
   return [{ name: "Tasks", tasks: value.map(item => ({ content: item.step.trim(), status: item.status })) }];
@@ -140,36 +181,32 @@ async function run() {
   if (name === "PreToolUse" && tool === SPAWN && !agentId) {
     const taskName = typeof inputOf.task_name === "string" ? inputOf.task_name : "";
     if (!taskName) return;
-    await withCore(event, async (core, ctx, _state, _save, root) => {
+    await withCore(event, async (_core, ctx, _state, _save, root) => {
+      inStage("spawn reserve");
       const agentPath = leadSpawnPath(taskName);
-      // A plan Kata could not give is not an empty one: a name that matches no item of it may still be one, so the spawn makes no item and runs untracked.
-      let text = "";
-      try {
-        const plan = (await core.todo.apply(ctx, "view", {}, { quiet: true }))?.view;
-        const known = !!plan && "phases" in plan && !plan.local && (await core.session.beforePrompt(ctx, { contract: false, inbox: false })).sections.plan !== undefined;
-        const matches = (plan && "phases" in plan ? plan.phases : []).flatMap((phase: any) => phase.tasks || []).some((item: any) => typeof item.ref === "string" && item.ref.replace(/[^a-z0-9]/g, "_") === taskName);
-        // A name that names no item becomes a `Kata task:` line, which the core turns into an item of that title when the child starts.
-        if (known) text = matches ? codexSpawnText(taskName) : trackFreeSpawns() ? `Kata task: ${taskName}` : "";
-        await root.tools.call(ctx, { startsChild: true });
-      } catch { text = ""; }
+      const text = await spawnTextFor(root, ctx, taskName, true) ?? "";
       // Each hook is its own process: the spawns still waiting for their children are put back in force, so this one is refused an item one of them holds. The child binds under its exact path,
       // the one key of the call; a spawn Codex rejected leaves a call replaced by the next of its path and dropped after a minute.
       await root.delegates.replay();
       const refusal = await root.delegates.reserve([text], agentPath);
       if (refusal) deny(refusal);
+      progress.reserved = true;
     });
     return;
   }
 
   if (name === "SubagentStart") {
     if (!agentId) return;
-    const agentPath = await rolloutAgentPath(event.transcript_path);
-    await withCore(event, async (core, ctx, _state, _save, root) => {
-      const text = agentPath ? root.delegates.spawnText(agentPath) : undefined;
-      if (agentPath) root.delegates.release(agentPath);
-      if (!root.delegates.agent(agentId)) {
-        // The spawn's reservation ended with the process that made it: the start decides from the call's text.
+    const agentPath = (await rolloutMeta(event.transcript_path))?.path;
+    await withCore(event, async (core, ctx, state, _save, root) => {
+      // The same turn again is a replay of a start the hook took: nothing is started twice, and the child hears its assignment again.
+      if (!(turnId && state.turns?.[agentId]?.starts?.includes(turnId))) {
+        const text = agentPath ? root.delegates.spawnText(agentPath) : undefined;
+        if (agentPath) root.delegates.release(agentPath);
+        // A start of an id the core knows goes on with its record: a final one that can resume (a report was posted, an issue assigned) wakes and posts its next report, one that cannot starts over,
+        // and one still running takes its exit back. A new id decides from the spawn's reservation, which ended with the process that made it: the call's text.
         await root.delegates.start({ id: agentId, sessionId: agentId, leadSessionId: rootId, text: text ?? "", itemPhase: SPAWN_PHASE, untracked: text === undefined });
+        noteTurn(state, agentId, "start", turnId);
       }
       // A subagent's thread starts here: it holds nothing yet.
       const prompt = await promptContext(core, ctx, root.session.ledger);
@@ -182,9 +219,10 @@ async function run() {
   // Codex reports no outcome, so a stop is an ended run.
   if (name === "SubagentStop") {
     if (!agentId) return;
-    await withCore(event, async (_core, _ctx, _state, _save, root) => {
-      const report = String(event.last_assistant_message || "").trim();
-      await root.delegates.exit(agentId, { outcome: "ended", report });
+    await withCore(event, async (_core, _ctx, _state, _save, _root, stopped) => {
+      const outcome = await stopped(agentId, turnId, String(event.last_assistant_message || "").trim(), typeof event.agent_transcript_path === "string" && event.agent_transcript_path ? event.agent_transcript_path : undefined);
+      // A late report with nowhere to go yet is kept for the session's next hook; this hook ends as any other, saving what it applied.
+      if (outcome !== "applied" && await keepStop(outcome)) notes.push(`kata-codex: the ${name} hook's report is kept for the session's next hook.\n`);
     });
     return;
   }
@@ -194,6 +232,7 @@ async function run() {
     await withCore(event, async (core, ctx, state, _save, root) => {
       const next = planOf(inputOf.plan);
       if (!next) return;
+      inStage("plan guard");
       const refusal = await core.todo.listRefusal(ctx, state.plans, next);
       if (refusal) deny(refusal);
       else root.session.ledger.progress();
@@ -238,9 +277,11 @@ async function run() {
       // `apply_patch` carries its patch in `command`.
       const patches = tool === "apply_patch" ? [inputOf.command, inputOf.patchText, inputOf.patch, inputOf.input].filter((patch): patch is string => typeof patch === "string").map(patch => ({ patch })) : [];
       const guarded = tool === "Bash" ? command !== undefined && { shell: { command } } : { changes: patches };
+      inStage("ref guard");
       const reason = guarded && await core.tools.refGuard(ctx, guarded);
       if (reason) return deny(reason);
       if (tool === "apply_patch" || !command) return;
+      inStage("shell route");
       try {
         const rewritten = await core.shell.route(ctx, command, { cwd: event.cwd || process.cwd(), ...(agentId ? { delegate: agentId, lead: rootId } : {}) });
         if (rewritten !== command) allow({ ...inputOf, command: rewritten });
@@ -366,12 +407,23 @@ async function run() {
   }
 }
 
-const guarded = () => (GUARDED_TOOLS as readonly string[]).includes(tool) || (!!agentId && (MCP_WRITES as readonly string[]).includes(mcpVerb(tool) ?? ""));
+// A lead's spawn that names an item is guarded too: one that could not reserve it would start a child nobody tracks.
+// With untracked spawns off a name that cannot be an item reserves nothing; input that could not be read might name one.
+const reservesSpawn = () => tool === SPAWN && !agentId && (unreadable || (typeof inputOf.task_name === "string" && !!inputOf.task_name && (trackFreeSpawns() || mayNameItem(inputOf.task_name))));
+// What a SubagentStop that did not get to apply its report leaves for the session's next hook.
+const keepStop = (outcome?: "waiting" | "failed"): Promise<boolean> => name === "SubagentStop" && !!agentId
+  ? spillStop(rootId, { agent: agentId, text: String(event.last_assistant_message || "").trim(), ...turnId ? { turn: turnId } : {}, ...typeof event.agent_transcript_path === "string" && event.agent_transcript_path ? { rollout: event.agent_transcript_path } : {} }, outcome).then(() => true, () => false)
+  : Promise.resolve(false);
+const guarded = () => (GUARDED_TOOLS as readonly string[]).includes(tool) || reservesSpawn() || (!!agentId && (MCP_WRITES as readonly string[]).includes(mcpVerb(tool) ?? ""));
 
 // The answer slot: before any work starts it holds the fail-safe answer (a guarded tool refused, anything else no answer), and the work only replaces it.
 // There is one deadline timer. Whatever the work is stuck on (the state file, Kata, a lock), it saves what it can, gives up the lock, and prints what stands.
+const RETRY = () => reservesSpawn() ? "retry the spawn." : "retry this operation so repository and delegate guards can run.";
+const stopped = () => `at its ${progress.stage} step after ${elapsedMs()} ms`;
+// The spawn's answer says what was not done while the item is not reserved: no child may start on it.
+const refusal = (why: string) => `${reservesSpawn() && !progress.reserved ? "Kata could not reserve the item; " : ""}${why}`;
 const failSafe = () => name === "PreToolUse" && guarded()
-  ? specific("PreToolUse", { permissionDecision: "deny", permissionDecisionReason: "Kata hook ran out of time or failed; retry this operation so repository and delegate guards can run." })
+  ? specific("PreToolUse", { permissionDecision: "deny", permissionDecisionReason: `${refusal("Kata hook ran out of time or failed")} ${stopped()}; ${RETRY()}` })
   : undefined;
 let decided = false, finished = false;
 const standing = () => output ?? (decided ? undefined : failSafe());
@@ -387,6 +439,8 @@ async function finish(late: boolean, failure?: string): Promise<void> {
     const within = (job: Promise<unknown> | undefined, ms: number) => Promise.race([(job ?? Promise.resolve()).then(() => true, () => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms))]);
     if (await within(atDeadline.save?.(), 150)) await within(atDeadline.release?.(), 100);
     else atDeadline.freeze?.();
+    // A stop cut off before its report was applied leaves it for the session's next hook, lock-free.
+    if (await keepStop()) notes.push(`kata-codex: the ${name} hook's report is kept for the session's next hook.\n`);
     notes.push(failure !== undefined
       ? `kata-codex: the ${name} hook failed: ${failure}; it tried to save what it had changed.\n`
       : `kata-codex: the ${name} hook ran out of time; it tried to save what it had changed, and the Kata work still waiting was left.\n`);
@@ -411,10 +465,16 @@ try {
 }
 catch (error) {
   const message = error instanceof Error ? error.message : String(error);
-  if (name === "PreToolUse" && guarded()) deny("Kata hook unavailable; retry this operation so repository and delegate guards can run.");
-  else if (error instanceof LockTimeout) {
+  if (name === "PreToolUse" && guarded()) {
+    // The lock wait and the failures after it are told apart in the answer; the error's own text goes to stderr only.
+    if (error instanceof LockTimeout) deny(`${refusal("Kata hook could not run")}: another Kata hook held this session's lock for ${Math.round(Date.now() - progress.lockFrom)} ms; ${RETRY()}`);
+    else deny(`${refusal("Kata hook ran out of time or failed")} ${stopped()}; ${RETRY()}`);
+    notes.push(`kata-codex: the ${name} hook for ${tool} failed: ${message}\n`);
+  } else if (error instanceof LockTimeout) {
+    // A stop's report is kept for a later hook of the session that takes it in.
+    const kept = await keepStop();
     // Say what this hook did not do, since Kata never sees it.
-    notes.push(`kata-codex: skipped the ${name} hook${tool ? ` for ${tool}` : ""}${agentId ? " of a subagent" : ""}: another hook kept the session state locked for this hook's whole time budget, so Kata did not see it.\n`);
+    notes.push(`kata-codex: skipped the ${name} hook${tool ? ` for ${tool}` : ""}${agentId ? " of a subagent" : ""}: another hook kept the session state locked for this hook's whole time budget, so Kata did not see it.${kept ? " The report is kept for the session's next hook." : ""}\n`);
   } else notes.push(`${message}\n`);
 }
 decided = true;

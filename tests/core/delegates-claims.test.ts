@@ -6,7 +6,7 @@ import { delegateKeys, sessionParentKeys } from "../../core/model";
 const DELEGATE = delegateKeys("omp"), SESSION = sessionParentKeys("omp");
 
 // Delegate claims: expired and swept claims, unassigns by a person, owner changes during a rollback, and the lead's TTL.
-const { kata, show, sweptClaim, labels, fault, lead, LEAD, childRef, resume, withSnapshot } = delegatesFixture();
+const { kata, show, sweptClaim, labels, fault, lead, LEAD, childRef, resume, withSnapshot, reportsOf, deleteIssue, savedDelegates, sessionParents } = delegatesFixture();
 
 const DELEGATE_KEYS = [DELEGATE.subagent, SESSION.session, DELEGATE.status, DELEGATE.parentAgent];
 const expectNoDelegateKeys = (metadata: Record<string, unknown>) => { for (const key of DELEGATE_KEYS) expect(metadata[key]).toBeUndefined(); };
@@ -577,4 +577,81 @@ test("a qualified twin's success line does not prove a refused bare claim of the
   await textOnly(a, `kata claim ${ref} --json; kata claim ${short} --json`, `${JSON.stringify({ kata_api_version: 1, issue: { short_id: short, qualified_id: ref, status: "open" } })}\nERR claim conflict: issue is already assigned to someone-else\n`);
   expect(assigns.filter(args => args[1] !== ref)).toEqual([]);
   expect(Date.parse((await show(ref)).issue.assignment_expires_on)).toBe(expires);
+});
+
+test("a delegate that ran no tool but returned an answer has it posted once on its issue, then the issue is rolled back", async () => {
+  const a = lead(); const parent = await a.plan(["Build the lone widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the lone widget");
+  await a.delegates.apply(a.started("lone", "Build the lone widget"));
+  await a.delegates.apply({ type: "reported", id: "lone", text: "The screenshot shows a clipped header." });
+  await a.delegates.apply({ type: "exited", id: "lone", outcome: "completed" });
+  await a.delegates.apply({ type: "exited", id: "lone", outcome: "completed" });
+  const view = await show(ref);
+  expect((view.comments ?? []).filter((c: any) => c.body.includes("clipped header"))).toHaveLength(1);
+  expectNoDelegateKeys(view.issue.metadata);
+  expect(view.issue.status).toBe("open");
+});
+
+test("a delegate that ran no tool and returned no answer, or only the host's wording, leaves no comment", async () => {
+  const a = lead(); const parent = await a.plan(["Build the mute widget", "Build the echo widget", "Lead step"]);
+  const mute = await childRef(parent, "Build the mute widget"), echo = await childRef(parent, "Build the echo widget");
+  await a.delegates.apply(a.started("mute", "Build the mute widget"));
+  await a.delegates.apply({ type: "reported", id: "mute", text: "  " });
+  await a.delegates.apply({ type: "exited", id: "mute", outcome: "aborted" });
+  await a.delegates.apply(a.started("echo", "Build the echo widget"));
+  await a.delegates.apply({ type: "reported", id: "echo", text: "Failed: aborted", synthetic: true });
+  await a.delegates.apply({ type: "exited", id: "echo", outcome: "aborted" });
+  for (const ref of [mute, echo]) {
+    const view = await show(ref);
+    expect(view.comments ?? []).toHaveLength(0);
+    expectNoDelegateKeys(view.issue.metadata);
+  }
+});
+
+test("a held report of an earlier turn that stopped normally is posted when the run that follows it is restored as a never-ended abort", async () => {
+  const a = lead(); const parent = await a.plan(["Build the lambda widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the lambda widget");
+  await a.delegates.apply(a.started("lambda", "Build the lambda widget"));
+  a.delegates.holdReport("lambda", "The earlier turn's complete answer.");
+  const b = await resume(a);
+  await b.view();
+  const posted = (await reportsOf(ref)).map(c => c.body).join("\n");
+  expect(posted).toContain("The earlier turn's complete answer.");
+});
+
+test("a late report of an earlier turn for a record whose issue is gone is dropped, not thrown", async () => {
+  const a = lead(); const parent = await a.plan(["Build the mu widget", "Lead step"]);
+  const ref = await childRef(parent, "Build the mu widget");
+  await a.delegates.apply(a.started("mu", "Build the mu widget"));
+  await a.delegates.apply({ type: "ranTool", id: "mu" });
+  await a.delegates.apply({ type: "reported", id: "mu", text: "The run's own answer." });
+  await a.delegates.apply({ type: "exited", id: "mu", outcome: "completed" });
+  await deleteIssue(ref);
+  await a.delegates.lateReport("mu", "An earlier turn's answer.");
+});
+
+test("a late report of an earlier turn for a finished record whose plan parent cannot be made throws and holds nothing, and posts on the plan parent once there is one", async () => {
+  const a = lead(); await a.view();
+  fault.failing = args => args[0] === "create";
+  await a.scout("nu-scout", "The run's own finding.");
+  let threw = false;
+  try { await a.delegates.lateReport("nu-scout", "An earlier turn's finding."); } catch { threw = true; }
+  expect(threw).toBe(true);
+  expect(savedDelegates(a.entries).filter(r => r.held)).toEqual([]);
+  fault.failing = undefined;
+  const b = await resume(a);
+  await b.view();
+  expect(await b.delegates.lateReport("nu-scout", "An earlier turn's finding.")).toBe(true);
+  const [parent] = await sessionParents("omp", a.id, true);
+  const posted = (await reportsOf(parent.qualified_id)).map(c => c.body).join("\n");
+  expect(posted).toContain("An earlier turn's finding.");
+});
+
+test("a late report of an earlier turn for a settled record that never bound posts on the plan parent and leaves it a tracked record", async () => {
+  const a = lead(); await a.view();
+  a.store.put({ id: "xi", sessionId: "xi", leadSessionId: a.id, leadTeammate: LEAD, teammate: "mate-xi", state: "settled", exited: "completed", planRef: "demo#zz1", text: "" } as any);
+  expect(await a.delegates.lateReport("xi", "An earlier turn's answer.")).toBe(true);
+  const [parent] = await sessionParents("omp", a.id, true);
+  expect(((await reportsOf(parent.qualified_id)).map(c => c.body).join("\n"))).toContain("An earlier turn's answer.");
+  expect(a.store.get("xi")?.reportedOn).toBeUndefined();
 });

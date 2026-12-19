@@ -6102,10 +6102,13 @@ ${r.report}`;
     if (finding)
       await readFinding(job, r, ref, cwd, finding, posted);
   }
+  async function reportPlace(job, r) {
+    return r.reportedOn ? { parent: r.reportedOn.ref, workspace: r.reportedOn.workspace } : r.blockedOn ? { parent: r.blockedOn.ref, workspace: r.blockedOn.workspace } : r.parent && r.workspace ? { parent: r.parent, workspace: r.workspace } : await env.plan.recordParent(job);
+  }
   async function recordRun(job, r, exited) {
     if (r.reportedOn && r.followUp)
       return reportOn(job, r, r.reportedOn.ref, r.reportedOn.workspace, "after a follow-up", exited, true);
-    const where = r.reportedOn ? { parent: r.reportedOn.ref, workspace: r.reportedOn.workspace } : r.blockedOn ? { parent: r.blockedOn.ref, workspace: r.blockedOn.workspace } : r.parent && r.workspace ? { parent: r.parent, workspace: r.workspace } : await env.plan.recordParent(job);
+    const where = await reportPlace(job, r);
     if (!where)
       throw new Error(`Subagent ${nameOf(r)}'s report waits for the lead's plan parent.`);
     r.reportedOn = { ref: where.parent, workspace: where.workspace };
@@ -6126,9 +6129,17 @@ ${r.report}`;
   async function settleOne(job, r) {
     await env.workflow?.replay(job, r);
     const ref = refOf(r);
+    let earlier, own;
     const foldHeld = () => {
       if (!r.held)
         return;
+      if (r.lostExit) {
+        if (earlier === undefined)
+          own = r.report;
+        earlier = [earlier, r.held].filter(Boolean).join(`
+
+`);
+      }
       const newer = r.report ?? "", room = Math.max(0, REPORT_LIMIT - newer.length - 2 - CUT_NOTE.length);
       r.report = newer ? `${r.held.length > room ? `${r.held.slice(0, room)}${CUT_NOTE}` : r.held}
 
@@ -6205,7 +6216,18 @@ ${newer}` : cut(r.held);
       const ours = r.state === "assigned" || issue.metadata?.[META.teammate] === r.teammate || holding(r, issue);
       if (await env.workflow?.drop(job, r, ref, cwd, issue))
         return settled();
-      if (r.followUp)
+      if (earlier && r.lostExit && r.state === "assigned") {
+        r.report = earlier;
+        try {
+          await postReport(job, r, ref, cwd, shown, exited);
+        } catch (error) {
+          r.held = earlier;
+          r.report = own;
+          throw error;
+        }
+        r.report = own;
+      }
+      if (r.followUp || r.state === "assigned" && !!r.report?.trim() && !r.reportSynthetic && !r.lostExit)
         await postReport(job, r, ref, cwd, shown, exited);
       if (idle && r.restore && ours)
         await rollback(job, r, issue, r.restore);
@@ -6310,6 +6332,14 @@ ${newer}` : cut(r.held);
     r.failure = undefined;
     r.queuedExit = undefined;
   };
+  const keepWaitingReport = (r) => {
+    if (r.state === "untracked" && r.report && !r.reportedOn) {
+      r.held = [r.held, r.report].filter(Boolean).join(`
+
+`);
+      r.report = undefined;
+    }
+  };
   const idleTeammate = (r) => idles(r) && r.state === "assigned" && r.exited === "completed";
   async function takeBackExit(job, r) {
     if (!r.exited)
@@ -6333,6 +6363,7 @@ ${newer}` : cut(r.held);
       }
       return;
     }
+    keepWaitingReport(r);
     clearExit(r);
     save(job, r);
   }
@@ -6356,6 +6387,8 @@ ${newer}` : cut(r.held);
       r.citesHandle = true;
       save(job, r);
     }
+    if (undecided(r) && !r.text.trim() && event.text.trim())
+      r.text = event.text;
     if (undecided(r))
       await assign(job, r);
     else {
@@ -6445,6 +6478,7 @@ ${newer}` : cut(r.held);
       }
       case "nextUse":
         if (r?.exited && !FINAL.has(r.state) && !idleTeammate(r)) {
+          keepWaitingReport(r);
           clearExit(r);
           save(job, r);
         }
@@ -6515,6 +6549,9 @@ ${newer}` : cut(r.held);
     leadInbox: r.leadInbox,
     offersTodo: offers(r),
     ended: describe(r).ended,
+    resumable: FINAL.has(r.state) && resumable(r),
+    finished: FINAL.has(r.state),
+    reported: !!(r.reportedOn || r.blockedOn),
     isTeammate: !!r.isTeammate,
     left: describe(r).left
   });
@@ -6533,6 +6570,15 @@ ${newer}` : cut(r.held);
     parentLabel: r.parentLabel,
     refused: r.refused
   });
+  function hold(id, text, within = NO_JOB) {
+    const r = env.store.get(id), report = cut(text.trim());
+    if (!r || !report || r.held?.includes(report))
+      return;
+    r.held = [r.held, report].filter(Boolean).join(`
+
+`);
+    save(within, r);
+  }
   return {
     apply,
     start: (host, within = NO_JOB) => apply({ type: "started", leadTeammate: env.teammate(), leadInbox: env.inbox.address(), teammate: teammateFor(host.id, host.leadSessionId, host.name), archiveId: archiveId(env.namespace, host.sessionId), ...host }, within),
@@ -6603,6 +6649,37 @@ ${newer}` : cut(r.held);
         await apply({ type: "reported", id, text: report, ...turn ? { turn } : {}, ...synthetic ? { synthetic } : {} }, within);
       await apply({ type: "exited", id, outcome, ...waiting ? { waiting } : {}, ...reason ? { reason } : {} }, within);
     },
+    async lateReport(id, text, within = NO_JOB) {
+      const r = env.store.get(id), report = cut(text.trim());
+      if (!r || !report)
+        return true;
+      return env.serial(async (job) => {
+        let at = r.reportedOn ?? (r.ref && r.binding ? { ref: r.ref, workspace: r.binding.workspace } : undefined);
+        if (!at) {
+          const where = await reportPlace(job, r);
+          if (!where)
+            return false;
+          at = { ref: where.parent, workspace: where.workspace };
+          if (r.state === "recorded") {
+            r.reportedOn = at;
+            save(job, r);
+          }
+        }
+        const own = r.report;
+        r.report = report;
+        try {
+          await commentReport(job, r, at.ref, at.workspace, "an earlier turn");
+        } catch (error) {
+          if (!isKataCode(error, "issue_not_found"))
+            throw error;
+          env.debug(error);
+        } finally {
+          r.report = own;
+        }
+        return true;
+      }, within);
+    },
+    holdReport: hold,
     resume(id, text, within = NO_JOB) {
       const r = env.store.get(id);
       return r ? open(within, startedOf(r, text)) : Promise.resolve();
