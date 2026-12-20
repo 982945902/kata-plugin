@@ -293,7 +293,7 @@ test("a child that never runs a tool leaves no issue and restores its plan task"
   const task = (await show(ref)).children.find((c: any) => c.title === "Write idle fixture tests");
   expect(task.status).toBe("open");
   expect(task.metadata[PI_KEYS.subagent]).toBeUndefined();
-  expect(task.metadata.teammate).toBeUndefined();
+  expect(task.metadata.teammate).toBe("pi");
   expect(task.metadata["todo.status"]).toBe("pending");
   expect(task.metadata["work.attention"]).toBeUndefined();
   expect(((await show(`pitest#${task.short_id}`)).labels ?? []).map((l: { label: string }) => l.label)).toEqual(["kata-plan"]);
@@ -395,6 +395,7 @@ test("a lead with no plan gets an automatic parent for its untracked child's rep
   const [made] = await sessionParents("pi", parent.sid, true);
   expect((await show(made.qualified_id)).children ?? []).toEqual([]);
   expect((await reportsOn(made.qualified_id)).map(([, body]: string[]) => body.endsWith("The build system is plain make."))).toEqual([true]);
+  expect((await show(made.qualified_id)).issue.metadata.teammate).toBeUndefined();
   await parent.event("session_shutdown", { reason: "quit" });
   expect((await show(made.qualified_id)).issue).toMatchObject({ status: "closed", closed_reason: "wontfix" });
 });
@@ -410,9 +411,9 @@ test("a child that worked but left its plan task open hands it back for review",
   const task = (await show(ref)).children.find((c: any) => c.title === "Write handback fixture tests");
   const view = await show(`pitest#${task.short_id}`);
   expect(view.labels.some((l: any) => l.label === "needs-review")).toBe(true);
-  expect(view.issue.metadata.teammate).toBeUndefined();
+  expect(view.issue.metadata.teammate).toBe("pi");
   expect(view.issue.metadata["todo.status"]).toBe("pending");
-  expect((await kata(["inbox", "--for", "pi-builder", "--json"])).requests.some((r: any) => r.ref.endsWith(task.short_id))).toBe(true);
+  expect((await kata(["inbox", "--for", "pi-builder/pi", "--json"])).requests.some((r: any) => r.ref.endsWith(task.short_id))).toBe(true);
   expect((await parent.call({ op: "done", task: "Write handback fixture tests", message, evidence })).isError).toBeUndefined();
   const closed = await show(`pitest#${task.short_id}`);
   expect(closed.issue.status).toBe("closed");
@@ -458,7 +459,7 @@ test("a child that closed its plan task leaves it closed and returned to the lea
   expect(view.issue.metadata[PI_KEYS.archive]).toBe(`pi:${child.sid}`);
   expect(view.labels.some((l: any) => l.label === "needs-review")).toBe(false);
   expect(view.issue.metadata[PI_KEYS.subagent]).toBeUndefined();
-  expect(view.issue.metadata.teammate).toBeUndefined();
+  expect(view.issue.metadata.teammate).toBe("pi");
   expect(view.issue.metadata["todo.status"]).toBe("completed");
 });
 

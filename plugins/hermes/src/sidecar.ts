@@ -252,7 +252,7 @@ export function createSidecar(init: Init) {
 		return { context: sent.text };
 	}
 
-	async function prompt(root: Root, data: Data, extra: Extra, deadline: number, child?: string): Promise<unknown> {
+	async function prompt(root: Root, data: Data, extra: Extra, deadline: number, child?: string, request?: string): Promise<unknown> {
 		// The first prompt answers what an earlier event (a `/kata` command, a turn end) could not: a session Hermes has no earlier turns of started here.
 		const first = !child && !root.started.has(root.id), late = !child && !first && root.fresh === undefined;
 		if (first || late) root.fresh = data.is_first_turn === true;
@@ -265,7 +265,7 @@ export function createSidecar(init: Init) {
 			return given(ledger.unsent(child, [{ name: "assignment", text: sections.assignment }, { name: "inbox", text: sections.inbox }], PROMPT_BUDGET), deadline);
 		}
 		release(root);
-		core.session.input();
+		core.session.input(request);
 		const { sections } = await core.session.beforePrompt(ctx, { contract: !root.hooks.contract || root.saved.compacted, inbox: true });
 		// The startup check reports through `ui.notify`, which owes the line to this prompt.
 		await core.session.startupNotice(ctx, {}).catch(debug);
@@ -533,7 +533,7 @@ export function createSidecar(init: Init) {
 					const root = rootOf(route.root, extra), deadline = deadlineOf(extra);
 					if (!route.child) root.cwd = extra.cwd;
 					// The lead's own prompt resumes a session that ended.
-					return queued(root, () => prompt(root, data, extra, deadline, route.child), !route.child);
+					return queued(root, () => prompt(root, data, extra, deadline, route.child, typeof data.user_message === "string" ? data.user_message : undefined), !route.child);
 				}
 				case "transform_tool_result": return toolResult(data, extra);
 				case "pre_tool_call": {

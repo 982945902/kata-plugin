@@ -4,7 +4,7 @@ import { createRefLearning, type ToolResult } from "./ref-learning";
 import { type ChildLead, type KataCore, type Lead, type Leaving, type PlanView, type PromptSections, type ShutdownReason, type StartOptions, type StopOptions, type TodoResult, type RunEngine } from "./core-api";
 import { createSessionView } from "./session-view";
 import { createLeadVerdicts } from "./lead-verdicts";
-import { createSessionInbox } from "./session-inbox";
+import { createSessionInbox, sessionName } from "./session-inbox";
 import { createLedger, LEAD_RECIPIENT, type Ledger } from "./session-ledger";
 import { createInboxSignals, type InboxSignals, type LiveInbox } from "./inbox";
 import { createDelegates, type Delegates, type DelegateAssignment, type DelegateHost, type DelegateStore, type RunPlugin } from "./delegates";
@@ -28,7 +28,7 @@ import { delegateCommand } from "./delegate-context";
 import { kataShell } from "./shell";
 import { createShellRoute } from "./shell-route";
 import { quote, quoteIfNeeded } from "./shell-lex";
-import { attachmentEvidence, delegateKeys, citedClose, closedTaskStatus, successorOf, type Successor, digest, docbankSelector, closeReasonOf, doneCloseArgs, evidenceValue, hasLabel, heldBySession, hasAutoParentMark, isAutomaticParent, itemTicket, META, nextRevision, parkedPr, PLAN_LABEL, proofMessage, proofProblem, SESSION_KEY, sessionParentKeys, shownEvidence, slug, tasksOf, teammateOf, textOf, TITLE_MAX, webUrl, NAMELESS_PLAN_TITLE, type Binding, type Change, type KataIssue, type KataShow, type OwnedOptions, type Plan, type Task } from "./model";
+import { attachmentEvidence, delegateKeys, citedClose, closedTaskStatus, successorOf, type Successor, digest, docbankSelector, closeReasonOf, doneCloseArgs, evidenceValue, hasLabel, heldBySession, hasAutoParentMark, isAutomaticParent, itemTicket, META, nextRevision, parkedPr, PLAN_LABEL, proofMessage, proofProblem, SESSION_KEY, sessionParentKeys, shownEvidence, slug, tasksOf, teammateOf, textOf, TITLE_MAX, webUrl, type Binding, type Change, type KataIssue, type KataShow, type OwnedOptions, type Plan, type Task } from "./model";
 import { OPEN, WORKING, type Status } from "./status";
 import { FULL_ID_REF, hasRef, isQualifiedRef, projectOf, qualify, QUALIFIED_REF_ONLY, qualifiedRef, qualifiedRefs, SHORT_ID_ONLY, sameRef, shortIdOf } from "./refs";
 import { afterLanded, createNativeMirror, savedNative, UnresolvedItem, type Unresolved } from "./native-mirror";
@@ -133,6 +133,7 @@ function resolved(given: CoreOptions) {
 		settingsReport: () => settings.report(),
 		attentionHarness: facts.attentionHarness,
 		noTranscript: !!facts.noTranscript,
+		hostTeammate: facts.defaultTeammate ? facts.inboxPrefix : undefined,
 		sessionInbox: (): string | undefined => facts.inboxPrefix && (!switched || settings.on("sessionInbox")) && (given.sessionInbox?.() ?? true) ? facts.inboxPrefix : undefined,
 	};
 }
@@ -265,7 +266,10 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	const configuredRef = () => setting("KATA_REF");
 
 	const autoStart = options.autoStart !== false;
-	const ownTeammate = () => state.sessionTeammate ?? setting("KATA_TEAMMATE") ?? "";
+	// A main session with no `KATA_TEAMMATE` writes as the teammate its host defaults it to (see `HostFacts.defaultTeammate`, fixed at the bind); a delegate's is its assigned one.
+	const implicitTeammate = () => state.sessionTeammate === undefined && !setting("KATA_TEAMMATE") ? state.leadTeammate : undefined;
+	const isDefaultName = (name: string) => !!options.hostTeammate && (name === options.hostTeammate || new RegExp(`^${options.hostTeammate}-.+-[0-9a-f]{6}$`).test(name));
+	const ownTeammate = () => state.sessionTeammate ?? (setting("KATA_TEAMMATE") || implicitTeammate()) ?? "";
 	const agentKey = (ctx: HostContext) => JSON.stringify([ctx?.agent?.kind, ctx?.agent?.id]);
 	let currentCtx: HostContext | undefined;
 	// Another identity's event can move currentCtx while a call awaits, so the context of the todo call the job serves decides.
@@ -280,20 +284,20 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		const pair = closeEnv(platform.env, args, namespace, options.noTranscript ? undefined : transcriptOf(run.ctx));
 		return host.exec(file, args, pair ? { ...run, env: { ...pair, ...run.env } } : run);
 	};
-	const kata = createKata({ path, exec, executable: options.executable, teammate: () => state.sessionTeammate, ctx: () => currentCtx, session: () => currentId, debug, abandoned: options.abandoned, minimum: options.minimumKata });
+	const kata = createKata({ path, exec, executable: options.executable, teammate: () => state.sessionTeammate ?? implicitTeammate(), ctx: () => currentCtx, session: () => currentId, debug, abandoned: options.abandoned, minimum: options.minimumKata });
 	// What the engine's helper modules ask of the delegates before they exist.
 	const late: Pick<Delegates, "assignment" | "agentOf" | "refs" | "roster" | "finding"> = {
 		assignment: ctx => delegates.assignment(ctx), agentOf: ctx => delegates.agentOf(ctx), refs: (purpose, ctx) => delegates.refs(purpose, ctx),
 		roster: lead => delegates.roster(lead), finding: uid => delegates.finding(uid),
 	};
 	const issues = createIssueGuard({ kata, exec, path, debug, now, setting, retryTakeover: wording.retryTakeover,
-		session: () => ({ id: currentId, down: state.scope === "down", parent: state.plan.parent, ownSessions: state.ownSessions, teammate: ownTeammate() }),
+		session: () => ({ id: currentId, down: state.scope === "down", parent: state.plan.parent, ownSessions: state.ownSessions, teammate: ownTeammate(), implicitTeammate: implicitTeammate() !== undefined, defaultName: isDefaultName }),
 		isLead: isLeadCall, delegates: () => delegates, hinted: ref => noteHint(ref) });
 	const { actor, whoami, work, owned, dropExpiry, recoverClaim, clearExpiryFlag, markReview, flagForReview } = issues;
 	const shell = kataShell({ basename: file => path.basename(file), executable: options.executable, vars: options.executableVars });
 	const learning = createRefLearning({ state, touched: () => touched, currentId: () => currentId, platform, shell, records: options.recordRuns, ran, wording, delegates: late,
 		configuredRef, refGuardOn, home, main, bounded, debug, tellLead: (key, line) => tellLead(key, line) });
-	const { knownRefs, workspaceProject, tomlProject, callFolder, shellInvocation, failedResult, mcpCalls, learn, refGuard, adviseCall, takeAdvice, actorOf } = learning;
+	const { knownRefs, workspaceProject, tomlProject, callFolder, shellInvocation, failedResult, replyOutcomes, mcpCalls, learn, refGuard, adviseCall, takeAdvice, actorOf } = learning;
 	// Whether the actor of the call (the one its writes were recorded under) wrote only docs or data, so a test is not the evidence that fits its work, and whether it is a delegate.
 	const actorOfJob = (job: Job): string => actorOf(job.ctx ?? currentCtx) ?? LEAD_ACTOR;
 	const docsOnly = (job: Job) => ran.docsOnly(actorOfJob(job));
@@ -313,7 +317,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		tell: (key, line) => tellLead(key, line, undefined, { keep: true, repeat: true }),
 	});
 	const settlement = createSettlement({
-		namespace, kata, owned, held,
+		namespace, kata, owned, work, held,
 		clock: now,
 		// The timer is omp's ctx timer (contained, cleared on session_shutdown) when the host has one; pi has none.
 		timer(fire, ms) {
@@ -332,7 +336,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	const nextStamp = () => (state.stamp = Math.max(now(), state.stamp + 1));
 	const withNamed = (base: Task[]) => state.named.length ? [...base.filter(t => !t.ticket), ...state.named].sort((a, b) => (a.at || 0) - (b.at || 0)) : base;
 	const delegates = createDelegates({
-		namespace, host: options.delegateHost ?? {}, wording, store: host.delegateStore, persist, retryLater: () => settlement.schedule(), kata, shell, serial, sessionId: () => currentId, cwd: workingDir, teammate: ownTeammate,
+		namespace, host: options.delegateHost ?? {}, wording, store: host.delegateStore, persist, retryLater: () => settlement.schedule(), kata, shell, serial, sessionId: () => currentId, cwd: workingDir, teammate: ownTeammate, teammateImplicit: () => implicitTeammate() !== undefined,
 		...(options.workflow ? { workflow: options.workflow } : {}), leadCore,
 		isLead: ctx => main(ctx as HostContext) && sid(ctx as HostContext) === currentId,
 		guard: { actor, owned, work, clearExpiryFlag, close: (job, args, cwd) => settlement.close(job, args, cwd) },
@@ -395,7 +399,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		clock: now,
 		httpTimeout: () => setting("KATA_HTTP_TIMEOUT"),
 	});
-	const snapshotNow = (records = delegates.saved()): Snapshot => encodeSnapshot({ sessionId: currentId ?? "", ownSessions: state.ownSessions, plan: state.held && !state.settled && !state.plan.local ? state.held : state.plan, named: state.named, deletedParent: state.deletedParent, planned: mem.planned,
+	const snapshotNow = (records = delegates.saved()): Snapshot => encodeSnapshot({ sessionId: currentId ?? "", ownSessions: state.ownSessions, plan: state.held && !state.settled && !state.plan.local ? state.held : state.plan, named: state.named, deletedParent: state.deletedParent, planned: mem.planned, teammate: state.leadTeammate,
 		settlement: settlement.snapshot(), delegates: records.filter(r => !FINAL.has(r.state)), lead: mem.lead.saved(), verdicts: mem.verdictCursor, unqualified: [...mem.unqualified.values()], hinted: [...mem.hinted], native: savedNative(state.native) });
 	function persist(job: Job): boolean {
 		mem.planned ||= state.plan.tasks.some(t => !runMade(t));
@@ -662,6 +666,13 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			return isUnusable(error) ? { kind: "down", error } : { kind: "other", error };
 		}
 	}
+	// Kata 0.27.0 gives a second repository whose remote ends in a taken name a project of its own, and its refusal carries no name for it: the plugin walks the same candidates, so its plan lands where `kata init` would link the folder.
+	async function withInitName(job: Job, cwd: string, refusal: Record<string, unknown>): Promise<Record<string, unknown>> {
+		const alias = refusal.alias;
+		if (refusal.project || typeof alias !== "string" || alias.startsWith("local://")) return refusal;
+		const project = await kata.initName(job, cwd, alias.replace(/\/+$/, "").replace(/\.git$/, ""));
+		return project ? { ...refusal, project } : refusal;
+	}
 	function probe(job: Job, cwd: string): Promise<boolean> {
 		if (state.scope !== "unknown" && state.scope !== "down") return Promise.resolve(true);
 		if (probing?.cwd === cwd) return probing.done;
@@ -671,7 +682,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			if (asked.kind === "other") throw asked.error;
 			if (asked.kind === "down") { wentDown(asked.error); return false; }
 			state.scope = asked.kind === "unbound" ? "unbound" : "workspace";
-			state.refusal = asked.kind === "unbound" ? asked.refusal : undefined;
+			state.refusal = asked.kind === "unbound" ? await withInitName(job, cwd, asked.refusal) : undefined;
 			return true;
 		})().finally(() => { if (probing?.done === done) probing = undefined; });
 		probing = { cwd, done };
@@ -710,7 +721,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		if (!local.length) { delete state.plan.local; markPlanRead(); return; }
 		restartPlan();
 		try {
-			const phases = [...new Set(local.map(t => t.phase))].map(phase => ({ phase }));
+			const phases = [...new Set(local.map(t => t.phase))].map(phase => ({ phase, items: local.filter(t => t.phase === phase).map(t => t.content) }));
 			await ensureParent(job, { list: phases }, ctx);
 			if (state.plan.local) { restartPlan(withNamed(local), true); return; }
 			const cwd = state.plan.workspace;
@@ -839,12 +850,14 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	async function bind(job: Job, ctx: HostContext, { replay = true, initRef, live, resumed }: BindOptions = {}) {
 		let assigned: DelegateAssignment | undefined;
 		if (!main(ctx)) { assigned = delegates.assignment(ctx); if (!assigned) return; }
-		const priorEnded = mem.endedParent;
+		const priorEnded = mem.endedParent, priorTeammate = state.leadTeammate;
 		// Read before the state is reset: a reader outside the queue must never see the empty plan across an await.
 		const short = configuredRef();
 		const cwdProject = short && !isQualifiedRef(short) ? await tomlProject(ctx.cwd).catch(() => undefined) : undefined;
 		Object.assign(state, newState(path.resolve(ctx.cwd)));
 		state.cwdProject = cwdProject;
+		// A rebind of the same session keeps its teammate through the reset: no call runs without it.
+		if (priorTeammate !== undefined && currentId === sid(ctx)) state.leadTeammate = priorTeammate;
 		state.boundAgent = agentKey(ctx);
 		state.sessionTeammate = assigned?.teammate;
 		state.assignedRef = assigned?.ref;
@@ -874,6 +887,13 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		// A forked session keeps the source id as the parent's owner: the parent's session_id metadata names it.
 		const parentOwner = source ?? id;
 		const saved = decodeSnapshot(snapshot);
+		// A main session with no `KATA_TEAMMATE` is fixed here, before anything of the new session calls Kata, to the teammate it keeps for good: the saved one (a resume, in whatever folder; a fork inherits its
+		// source's, since it counts as its source), else the name its address will have, computed from the folder and the session id without waiting for Kata's daemon to name the actor, else the host name when no
+		// address is derived. The name Kata's daemon later derives for the address can differ only for a session resumed in another folder; the teammate stays as it was first fixed.
+		if (main(ctx) && id && options.hostTeammate && !setting("KATA_TEAMMATE")) {
+			const prefix = options.sessionInbox?.();
+			state.leadTeammate = (isNew ? undefined : priorTeammate) ?? saved.teammate ?? (prefix && !setting("KATA_INBOX_USER") ? sessionName(prefix, platform.path, ctx.cwd, id) : options.hostTeammate);
+		}
 		mem.planned ||= saved.planned;
 		// A resumed lead takes its queue and told keys back; a fork takes the told keys only: the queued lines are its source's to show.
 		if (isNew && main(ctx)) mem.lead.restore(saved.lead, { toldOnly: !!source });
@@ -959,6 +979,8 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 						markPlanRead();
 					} else {
 						setParent({ parent: qualified, workspace, sessionId: owner, auto, label: savedChoice?.label });
+						// A parent that carries this session's end marks is read again at its next prompt, which takes them back.
+						if (auto && issue.status === "open" && issue.metadata?.[keys.ended] === id) carriesEnd = id;
 						// An explicit parent loses its claim expiry for the session. A failed drop leaves the claim to Kata's sweep: bind logs that and goes on.
 						if (isExplicitParent(choice)) await dropExpiry(job, qualified, workspace, issue).catch(logFailure("Kata claim expiry not dropped"));
 						await load(job, workspace);
@@ -1121,9 +1143,9 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 
 	// Creates under a key only this plugin uses, so a replay returns the first create's issue. Kata fingerprints that create (effective priority, session mark, parent teammate), so a changed one is refused with `idempotency_mismatch`; the issue it names is still this key's and is adopted. No priority is passed, so a broken [create] section fails with Kata's own validation error.
 	// `--force-new` skips Kata's look-alike soft-block, since keyed issues are deliberate; a plan task (`lookalikes`) tries without it first, retries on `duplicate_candidates` and returns the candidates.
-	async function keyedCreate(job: Job, key: string, args: string[], cwd: string, lookalikes = false): Promise<Created | { deleted: string; error: unknown }> {
+	async function keyedCreate(job: Job, key: string, args: string[], cwd: string, lookalikes = false, bare = false): Promise<Created | { deleted: string; error: unknown }> {
 		let out: CreateOutput, candidates: Candidate[] | undefined;
-		const run = (force: boolean) => kata.run(job, ["create", "--idempotency-key", key, ...(force ? ["--force-new"] : []), ...args], cwd);
+		const run = (force: boolean) => kata.run(job, ["create", "--idempotency-key", key, ...(force ? ["--force-new"] : []), ...args], cwd, bare ? { bare } : undefined);
 		try {
 			try { out = JSON.parse(await run(!lookalikes)); }
 			catch (error) {
@@ -1221,7 +1243,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	async function mark(job: Job, ref: string, task: Task, from: Status, to: "in_progress" | "pending" | "blocked", change: Change, cwd: string, decision: KataIssue): Promise<KataIssue> {
 		// A started or blocked plan task is this session's: another session's lead may not rework it without a takeover.
 		const session = markingSession(job);
-		if (session && !task.ticket && WORKING.has(to)) decision = await work(job, ref, SESSION_KEY, session, cwd, decision);
+		if (session && !task.ticket && WORKING.has(to)) { decision = await work(job, ref, SESSION_KEY, session, cwd, decision); task.marked = true; }
 		if (to === "blocked") {
 			// A block that cites a PR parks the task on its review: the PR is recorded and attention asks for it, until a session start finds the PR merged (see `sweepParked`).
 			const reason = change.pr ? waitingOnReviewReason(change.pr, change.reason) : change.reason || blockedInPlanReason(wording.tool);
@@ -1281,7 +1303,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			// Starting a started plan task again changes only its mark: a task no session holds (released by a graceful end, or
 			// older than the mark) becomes this session's.
 			const session = markingSession(job);
-			if (to === "in_progress" && session && validated) task.revision = (await work(job, task.ref, SESSION_KEY, session, cwd, validated)).revision;
+			if (to === "in_progress" && session && validated) { task.revision = (await work(job, task.ref, SESSION_KEY, session, cwd, validated)).revision; task.marked = true; }
 			return;
 		}
 		if (task.ticket) { await transitionNamed(job, task, to, change, cwd, asked); if (to === "in_progress") touched.seen.start(windowKey(task)); return; }
@@ -1715,10 +1737,10 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 	}
 
 	const ownPlanOps = createPlanOps({
-		namespace, state, memory: () => mem, kata, debug, path, platform, home, nextStamp, configuredRef, currentId: () => currentId, sessionName: () => host.getSessionName?.(), issues, tellLead,
+		namespace, state, memory: () => mem, kata, debug, path, platform, home, nextStamp, configuredRef, currentId: () => currentId, sessionName: () => host.getSessionName?.(), firstRequest: () => ledger.opening, issues, tellLead,
 		wentDown, workspaceProject, dropAutoParent: ref => settlement.dropAutoParent(ref), probedSession, adopt, adoptClaimed, goLocal, setParent, orForgotten, destination, keyedCreate, remove, load,
 	});
-	const { noteKey, note, unflag, inPlan, localTask, clearAttention, settleTicket, parentSources, createAutomaticParent, markAutomaticParent, ensureParent, planFolder, movePlan } = ownPlanOps;
+	const { noteKey, note, unflag, inPlan, localTask, clearAttention, settleTicket, parentSources, parentTitle, createAutomaticParent, markAutomaticParent, ensureParent, planFolder, movePlan } = ownPlanOps;
 	// The ref a Kata call from the session's folder names for KATA_REF: the qualified parent a short one was kept on (see `explicitParent`), else KATA_REF itself.
 	const attendedRef = (ctx: HostContext) => { const explicit = configuredRef(); return explicit ? explicitParent(parentSources(ctx))?.parent ?? explicit : undefined; };
 	const plan: PlanOps = { ...ownPlanOps, apply, transition, load, enterPlan, replayLocal, reopenParent };
@@ -1905,17 +1927,23 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		for (const { task, previous, first } of moves) {
 			await commentTakeover(job, task.ref, previous, session, first.revision, "which started it", cwd);
 			const current = await owned(job, task.ref, cwd, { mayClaim: "check", who });
-			if (heldBySession(current, state.ownSessions) === previous) await work(job, task.ref, SESSION_KEY, session, cwd, current);
+			let moved = current;
+			if (heldBySession(current, state.ownSessions) === previous) moved = await work(job, task.ref, SESSION_KEY, session, cwd, current);
+			// A host-default teammate the other session left on the item is this session's from the takeover on.
+			const mine = ownTeammate(), theirs = teammateOf(moved);
+			if (mine && implicitTeammate() !== undefined && theirs && theirs !== mine && isDefaultName(theirs)) await work(job, task.ref, META.teammate, mine, cwd, moved);
 			taken.add(task.ref);
 		}
 		return taken;
 	}
 
-	// A lead that ends gracefully releases its tasks so the next session continues without a takeover; a crash releases nothing.
+	// A lead that ends gracefully releases its open tasks, pending ones included (a task carries its session's mark whatever its status), so the next session continues without a takeover; a crash releases nothing.
 	// A task whose close waits to retry keeps its mark: moving it changes the task's revision, which voids that close.
 	function leaving(session = currentId): Leaving | undefined {
 		if (!session || !state.plan.parent || state.plan.local) return undefined;
-		const refs = state.plan.tasks.filter(t => !t.ticket && !t.delegated && !t.holder && WORKING.has(t.status) && !settlement.hasTaskClose(t.ref)).map(t => t.ref);
+		// The shutdown has a time limit, so what is released first is what the loaded plan shows marked (started ones before pending ones); an item it shows unmarked needs no read at all.
+		const rank = (t: Task) => (t.marked ? 0 : 1) + (WORKING.has(t.status) ? 0 : 0.5);
+		const refs = state.plan.tasks.filter(t => !t.ticket && !t.delegated && !t.holder && t.marked !== false && OPEN.has(t.status) && !settlement.hasTaskClose(t.ref)).sort((a, b) => rank(a) - rank(b)).map(t => t.ref);
 		return refs.length ? { session, workspace: state.plan.workspace, parent: state.plan.parent, refs } : undefined;
 	}
 	async function moveMarks(job: Job, from: Leaving | undefined, to: string | undefined): Promise<void> {
@@ -1932,10 +1960,24 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 
 	// The end-of-session audit of the lead whose plan is bound (a shutdown of kind `end`, or `session.leave`): the plan is read, `prepare` runs
 	// (teammates end, a parent probe), then every automatic parent is swept as the session's end. Returns the tasks the lead leaves.
+	// The session whose end audit ran last, and whether the person spoke since: a session that goes on after its end (a switch omp vetoed, a resume) takes back the marks at its next prompt.
+	// `carriesEnd`: the session whose parent carries the marks of its end (it ended here, or was bound with them), so only its next prompt reads the parent again.
+	let endedSession: string | undefined, carriesEnd: string | undefined, spoke = false;
+	async function reclaimEnded(job: Job): Promise<void> {
+		spoke = false;
+		endedSession = undefined;
+		carriesEnd = undefined;
+		if (!state.plan.parent || !state.plan.auto || state.plan.local) return;
+		try {
+			const decision = await owned(job, state.plan.parent, state.plan.workspace, { mayClaim: true, silent: true });
+			if (decision.metadata?.[keys.ended] !== undefined) await markAutomaticParent(job, state.plan.parent, state.plan.workspace, decision);
+		} catch (error) { debug(error); }
+	}
 	async function endLead(job: Job, prepare?: () => Promise<void> | void): Promise<Leaving | undefined> {
 		await load(job, state.plan.workspace).catch(debug);
 		await prepare?.();
 		await sweep(job, true, true);
+		endedSession = carriesEnd = currentId;
 		return leaving();
 	}
 	// A main session starts: the session it replaces ends (its attention, its tasks) or hands its tasks to this fork, then this one binds and its attention
@@ -1946,7 +1988,10 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		// A switch away from a bound lead ends it; a switch to its own fork hands its tasks on (settleFork).
 		const forkOf = forkSource(ctx);
 		const switchedToFork = !!currentId && forkOf === currentId && state.bound;
-		const ending = currentId && id && currentId !== id && state.bound && !switchedToFork ? leaving() : undefined;
+		const switchedAway = !!currentId && !!id && currentId !== id && state.bound && !switchedToFork;
+		// A host that fires no shutdown for the session a switch leaves (Claude Code's /clear and /resume) has it audited as an end here, before the bind replaces its plan.
+		if (switchedAway && endedSession !== currentId && !state.plan.local) await endLead(job).catch(debug);
+		const ending = switchedAway ? leaving() : undefined;
 		let source: Leaving | undefined;
 		if (switchedToFork) source = leaving();
 		// pi: the source's instance handed over what it left at its fork shutdown (read below, after bind, if it did not).
@@ -2097,7 +2142,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 				call.tickets = [...resolved.values()];
 				const creates = needsParent(items);
 				if (creates && !state.plan.parent && !state.plan.local) {
-					await ensureParent(job, { list: [{ phase }], message: params.message }, ctx);
+					await ensureParent(job, { list: [{ phase }], items, message: params.message }, ctx);
 					cwd = state.plan.workspace;
 					children = await load(job, cwd);
 				}
@@ -2464,6 +2509,16 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		return { text: failed || pending ? notice : text, changed: !failed && !pending && sub !== "" };
 	}
 
+	// The lead's shell replies recorded before their command ran are settled by its result, whichever entry a host's shell result comes through (`tools.result`, or `tools.learn` for the hosts that report only that).
+	async function learnResult(ctx: HostContext, event: ToolResult): Promise<void> {
+		const invocation = leadCore ? shellInvocation(ctx, event) : undefined;
+		if (invocation) {
+			const { uids, calls } = replyOutcomes(event, invocation.command, invocation.cwd);
+			if (uids.length || calls.length) verdicts.settleOwnReplies(invocation.command, { uids, refused: calls.filter(call => call.outcome === "refused").map(call => call.reply) });
+		}
+		await learn(ctx, event);
+	}
+
 	// A claim of a ticket the lead was told to claim is the session's work: owned first (a refusal stops here, and nothing is written), then its expiry dropped and
 	// attention started, which `recoverClaim` replaces only when the start did not apply, as in `adopt`. Attention is recorded in `attended`, so the session's end ends it
 	// under the owner guard. Only the lead's shell reaches this (`shellInvocation`), never a delegate's.
@@ -2740,8 +2795,8 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 		const found = await automaticParentOf(job, lead.sessionId, workspace);
 		if (found) return { ref: found.parent };
 		const where = await destination(job, workspace);
-		const created = await createAutomaticParent(job, lead.sessionId, NAMELESS_PLAN_TITLE, where, workspace, lead.teammate, undefined, true);
-		if (!created.issue.owner) await kata.run(job, ["claim", created.ref, "--if-unowned", "--teammate", lead.teammate], workspace);
+		const created = await createAutomaticParent(job, lead.sessionId, parentTitle({ delegated: true }, lead.sessionId), where, workspace, undefined, true);
+		if (!created.issue.owner) await kata.run(job, ["claim", created.ref, "--if-unowned"], workspace, { bare: true });
 		await markAutomaticParent(job, created.ref, workspace, (await kata.show(job, created.ref, workspace)).issue, false);
 		return { ref: created.ref, label: lead.label ?? where.label };
 	}
@@ -2789,7 +2844,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 
 	const sessionView = createSessionView({ state, touched: () => touched, currentId: () => currentId, platform, kata, attention, attentionRead: () => attentionRead, inbox: box, debug, probe, askKata, wentDown, actor,
 		retryHeld: ctx => state.hubOutage && main(ctx) ? serial(job => parentReady(job, ctx, true)).catch(debug) : Promise.resolve(),
-		actorConfirmed: id => issues.confirmed(id), candidate, workspaceProject, teammate: ownTeammate, configuredRef, refGuardOn, executable: options.executable,
+		actorConfirmed: id => issues.confirmed(id), candidate, workspaceProject, teammate: ownTeammate, teammateImplicit: () => implicitTeammate() !== undefined, configuredRef, refGuardOn, executable: options.executable,
 		executableSetting: options.executableSetting, debugFile: options.debugFile, get liveInbox() { return host.liveInbox; }, pluginVersion: options.pluginVersion, settingsReport: options.settingsReport });
 	const { agentHooks, agentHook, startupProblem } = sessionView;
 	const completion = createTicketCompletion(kata, () => ({ session: currentId, cwd: workingDir(), defaultProject: setting("KATA_DEFAULT_PROJECT") }), debug, platform);
@@ -2878,6 +2933,8 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			// A branch switch reloads the host's settings first, so the live inbox follows the address they now give; a tree move stays in one session and only rebinds.
 			async branch(ctx) { const lead = await rebind(ctx); if (main(ctx)) box.rejoin(ctx); return lead; },
 			address: () => box.sessionAddress(),
+			teammate: () => ownTeammate(),
+			teammateImplicit: () => implicitTeammate() !== undefined,
 			inboxReady: () => box.ready(),
 			stopInbox: () => box.stop(),
 			// A move within the session may leave the messages a live request was delivered in behind.
@@ -2886,7 +2943,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			forgetTold(recipient = LEAD_RECIPIENT) { box.forgetTold(); ledger.forget(recipient); },
 			// Shared with the delegates' cores.
 			ledger,
-			input() { ledger.input(); },
+			input(text) { spoke = true; ledger.input(text); },
 			// Nothing until the poll interval has passed since the last mark, then the section's text when it differs from what `recipient` was last given (an empty one says so).
 			async inboxDue(ctx, recipient = LEAD_RECIPIENT) {
 				const marks = ledger.inbox(recipient);
@@ -2934,6 +2991,7 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 				const read = prompt.plan !== false && !options.mirror ? reloadPlan(ctx, "delegated")?.then(ok => { fresh = ok; }) : undefined;
 				await bounded(Promise.all([
 					main(ctx) && currentId !== sid(ctx) ? serial(job => enter(job, ctx)) : undefined,
+					main(ctx) && spoke && carriesEnd !== undefined && carriesEnd === currentId ? serial(job => reclaimEnded(job)) : undefined,
 					turnReads?.done,
 					read,
 				]), main(ctx) ? LIMITS.boundMs : LIMITS.delegatePromptMs);
@@ -2977,11 +3035,11 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 			async result(ctx, event) {
 				see(ctx);
 				await observeToolResult(event, ctx);
-				await learn(ctx, event);
+				await learnResult(ctx, event);
 				return lead();
 			},
 			async idle(ms) { await bounded(Promise.all([serial(async () => undefined), labels.idle(), verdicts.idle(), box.idle(), Promise.all(sweeping)]), ms); },
-			learn,
+			learn: learnResult,
 			unboundClaim(ctx) {
 				if (!main(ctx) || sid(ctx) !== currentId || state.plan.local) return undefined;
 				for (const note of mem.claimNotes.values()) {
@@ -3076,7 +3134,13 @@ function buildCore(host: CoreHost, given: CoreOptions, newSession: () => void, s
 				}
 				return undefined;
 			},
-			refGuard,
+			// Before the command runs: the lead's own shell reply to a comment comes back from Kata with no teammate, as a user's does, and the inbox follower may read it before the result arrives,
+			// so it is remembered now to keep it from being read as a verdict; a call the guard refuses never runs and is not remembered.
+			refGuard: async (ctx, call, also) => {
+				const refused = await refGuard(ctx, call, also);
+				if (refused === undefined && leadCore && main(ctx) && "shell" in call && typeof call.shell.command === "string") for (const found of shell.call(call.shell.command, call.shell.cwd ?? ctx.cwd ?? platform.cwd()).calls) if (found.reply) verdicts.ownReply(found.reply, call.shell.command);
+				return refused;
+			},
 			refs: ctx => ({ refs: [...knownRefs(ctx)], projects: [...touched.learnedProjects] }),
 		},
 		todo: {

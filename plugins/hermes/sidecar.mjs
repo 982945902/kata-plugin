@@ -87,6 +87,7 @@ var LIMITS = {
   ticketStaleMs: 30000,
   ticketRetryMs: 5000,
   ticketListMs: 5000,
+  ownReplyMs: 30 * 60000,
   mcpRefusalMs: 10 * 60000,
   agentsviewLabelMs: 5000,
   parkedPrSweepMs: 60000,
@@ -266,12 +267,6 @@ function taskMarker(text) {
   return /^[ \t]*Kata task:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$/m.exec(text)?.[1];
 }
 
-// core/status.ts
-var OPEN = new Set(["pending", "in_progress", "blocked"]);
-var WORKING = new Set(["in_progress", "blocked"]);
-var isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-var asRecord = (value) => isRecord(value) ? value : undefined;
-
 // core/sha256.ts
 var K = new Uint32Array([
   1116352408,
@@ -412,7 +407,8 @@ var CLAIM_EXPIRED = "claim expired without hand-off";
 var sweepMarked = (issue) => issue.metadata?.[META.attention] === "needs-human" && issue.metadata?.[META.attentionMsg] === CLAIM_EXPIRED;
 var swept = (issue) => !issue.owner && sweepMarked(issue);
 var TITLE_MAX = 120;
-var NAMELESS_PLAN_TITLE = "Todo plan: tasks";
+var OLD_FALLBACK_TITLE = /^Todo plan: tasks$/i;
+var SESSION_PARENT_LABEL = "kata-session-parent";
 function successorOf(issue) {
   const reason = issue.closed_reason;
   const ref = issue.successor?.qualified_id;
@@ -440,9 +436,9 @@ function heldBySession(issue, own) {
   const meta = issue.metadata, session = meta?.[SESSION_KEY];
   if (!own.length || issue.status !== "open" || typeof meta?.[META.phase] !== "string" || typeof session !== "string" || !session)
     return;
-  return WORKING.has(openTaskStatus(meta[META.status])) && !own.includes(session) ? session : undefined;
+  return !own.includes(session) ? session : undefined;
 }
-var heldMessage = (ref, holder) => `Plan task ${ref} was started by another session (${holder}), which has not released it`;
+var heldMessage = (ref, holder) => `Plan task ${ref} is held by another session (${holder}), which has not released it`;
 var hasLabel = (issue, label) => (issue.labels ?? []).some((l) => (typeof l === "string" ? l : l?.label) === label);
 var parkedOn = (meta) => {
   const url = meta[META.prUrl];
@@ -475,6 +471,7 @@ function tasksOf(children, parent, rule) {
       at: Date.parse(c.created_at),
       delegated: rule.delegated(c),
       holder: rule.holder(c),
+      marked: typeof meta[SESSION_KEY] === "string" && meta[SESSION_KEY] !== "",
       released: status === "in_progress" && !meta[SESSION_KEY] ? true : undefined,
       review: hasLabel(c, NEEDS_REVIEW),
       handedBack: status === "pending" && hasLabel(c, NEEDS_REVIEW) ? handedBackBy(meta[META.attentionMsg]) : undefined,
@@ -487,7 +484,7 @@ function tasksOf(children, parent, rule) {
     };
   });
 }
-var sessionParentKeys = (namespace) => ({ auto: `${namespace}.auto_parent`, session: `${namespace}.session_id`, title: `${namespace}.parent_title`, titled: `${namespace}.parent_title_from_delegates`, workspace: `${namespace}.workspace`, moved: `${namespace}.moved_to`, label: `${namespace}-session` });
+var sessionParentKeys = (namespace) => ({ auto: `${namespace}.auto_parent`, session: `${namespace}.session_id`, title: `${namespace}.parent_title`, titled: `${namespace}.parent_title_from_delegates`, workspace: `${namespace}.workspace`, moved: `${namespace}.moved_to`, label: `${namespace}-session`, ended: `${namespace}.ended_by`, endedMarks: `${namespace}.ended_marks` });
 var delegateKeys = (namespace) => ({
   subagent: `${namespace}.subagent_id`,
   archive: `${namespace}.delegate_session_id`,
@@ -880,7 +877,7 @@ function render(plan, wording, delegation, isDelegated, order = []) {
   for (const phase of phases) {
     lines.push(perPhase ? `${phase.name} (${count(phase.tasks)}):` : `${phase.name}:`);
     for (const t of phase.tasks)
-      lines.push(`  ${t.waiting ? MARK.completed : MARK[t.status]} ${listedName(t)}${t.waiting && t.prUrl ? ` — waiting on merge of ${t.prUrl}` : ""}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — started by session ${t.holder}` : ""}${delegation(t) || handedBackMark(t)}`);
+      lines.push(`  ${t.waiting ? MARK.completed : MARK[t.status]} ${listedName(t)}${t.waiting && t.prUrl ? ` — waiting on merge of ${t.prUrl}` : ""}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — held by session ${t.holder}` : ""}${delegation(t) || handedBackMark(t)}`);
   }
   return lines.join(`
 `);
@@ -1005,6 +1002,11 @@ var goLocalNotice = (outage, tool) => `Kata is unreachable${outage ? ` (${outage
 var adoptedParentClose = (parent) => `This session adopted ${parent} as its plan parent.`;
 var takeoverComment = (to, from, kind) => `Taken over by session ${to} from session ${from}, ${kind}.`;
 var movedPlanClose = (by) => `This session moved its plan to ${by}, in project ${projectOf(by)}; this parent held no completed work.`;
+var endedEmptyParent = (namespace, sessionId) => `${namespace.toUpperCase()} session ${sessionId}: session ended before it planned any task, so this parent held no work and is closed as wontfix.`;
+var endedParentAttention = "session ended with tasks still open";
+var endedParentComment = (namespace, sessionId, open) => `${namespace.toUpperCase()}: session ${sessionId} ended with ${open.length} task${open.length === 1 ? "" : "s"} still open, so this automatic parent is labelled needs-review and flagged for a person to decide what happens to ${open.length === 1 ? "it" : "them"}:
+${open.map((t) => `- ${t.ref} ${t.title}`).join(`
+`)}`;
 var planParentBody = (namespace, sessionId) => `Todo plan from ${namespace} session ${sessionId}.`;
 var requireProofLine = (problem, ref, content, hold, seen, options = {}) => `Kata needs ${problem} to close ${ref} ("${content}") as done; evidence is ${RULES.evidence}.${options.noTest ? ` This work touched only docs or data a test does not run: cite ${NO_TEST_EVIDENCE} before a test.` : ""} If it is not verified, block it instead. ${hold}${options.delegate ? ` ${REMAINING_LEAVES_OPEN}` : ""}${seen ? `
 ${seen}` : ""}`;
@@ -1165,6 +1167,12 @@ function unescapeToml(text) {
   return bad ? undefined : out;
 }
 
+// core/status.ts
+var OPEN = new Set(["pending", "in_progress", "blocked"]);
+var WORKING = new Set(["in_progress", "blocked"]);
+var isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var asRecord = (value) => isRecord(value) ? value : undefined;
+
 // core/platform.ts
 var KATA_STORE_ENV = ["KATA_HOME", "KATA_DB", "KATA_DSN", "KATA_SERVER", "KATA_AUTH_TOKEN", "KATA_DAEMON"];
 var trimmed = (value) => typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -1264,6 +1272,7 @@ var isHubOutage = (error) => {
   return found?.code === "federation_offline" && found.info.exit === 7;
 };
 var MINIMUM = [0, 24, 0];
+var INIT_NAMES_FROM = "0.27.0";
 var MINIMUM_VERSION = MINIMUM.join(".");
 var FIX_UPGRADE = "Upgrade Kata and retry.";
 var FIX_INSTALL = "Install a versioned release (Homebrew, release archive or kata update), or check out a release tag in a clone and run make install.";
@@ -1298,15 +1307,15 @@ function createKata(env) {
       store.seen.clear();
     }
   }
-  function argv(args, cwd, workspace = true) {
+  function argv(args, cwd, workspace = true, bare = false) {
     const plain = args[0] === "agent-contract-hook" || args[0] === "version";
-    const teammate = env.teammate();
+    const teammate = bare ? undefined : env.teammate();
     const at = args.indexOf("--"), end = at < 0 ? args.length : at;
     const flags = [...plain || args.slice(0, end).includes("--json") ? [] : ["--json"], ...teammate !== undefined && !plain ? ["--teammate", teammate] : [], ...workspace ? ["--workspace", env.path.resolve(cwd)] : []];
     return [...args.slice(0, end), ...flags, ...args.slice(end)];
   }
-  async function invoke(job, input, cwd, { timeout = LIMITS.kataCallMs, workspace = true, env: childEnv, input: stdin } = {}) {
-    const args = argv(input, cwd, workspace);
+  async function invoke(job, input, cwd, { timeout = LIMITS.kataCallMs, workspace = true, env: childEnv, input: stdin, bare } = {}) {
+    const args = argv(input, cwd, workspace, bare);
     if (!isRead(args)) {
       if (frozen) {
         refused++;
@@ -1438,6 +1447,29 @@ function createKata(env) {
       return new Set;
     }),
     pin: async (job, ref, cwd) => qualify(job, (await show(job, ref, cwd)).issue, cwd, ref),
+    async initName(job, cwd, identity) {
+      const version = release?.version;
+      if (!version || !meetsMinimum(version, INIT_NAMES_FROM))
+        return;
+      const parts = identity.split("/");
+      const candidates = [identity.split(/[/:]/).at(-1), ...parts.length > 2 ? [parts.slice(1).join("-")] : [], ...parts.length > 1 ? [parts.join("-")] : []];
+      try {
+        const held = await projects(job, cwd, true);
+        for (const name of candidates) {
+          if (!name.trim() || !/^[\p{L}\p{M}\p{N}\p{P}\p{S} ]+$/u.test(name))
+            return;
+          const project = held.find((p) => p.name === name);
+          if (!project)
+            return name;
+          const shown = JSON.parse(await run(job, ["projects", "show", String(project.id), "--json"], cwd, { timeout: LIMITS.projectCreateMs, workspace: false }));
+          if (!Array.isArray(shown.aliases) || shown.aliases.length === 0)
+            return name;
+        }
+      } catch (error) {
+        env.debug(error);
+      }
+      return;
+    },
     async createProject(job, name, cwd) {
       registered = undefined;
       await run(job, ["projects", "create", name], cwd, { timeout: LIMITS.projectCreateMs, workspace: false });
@@ -3246,6 +3278,7 @@ function kataShell({ basename, executable, vars }) {
         as: parsed.options.has("--as"),
         target: kind === "claim" ? first : attention ? second : undefined,
         closes: kind === "close" ? first : undefined,
+        reply: kind === "comment" ? parsed.value("--reply") : undefined,
         folder: folderOf(invocation, parsed, cwd)
       };
     });
@@ -3597,6 +3630,13 @@ function createRefLearning(e) {
     return !main(ctx) || !event.shell ? undefined : { command: event.shell.command, cwd: event.shell.cwd || ctx.cwd };
   }
   const failedResult = (event) => !!event.isError || typeof event.details?.exitCode === "number" && event.details.exitCode !== 0;
+  function replyOutcomes(event, command, cwd) {
+    const { calls, lone } = shell.call(command, cwd), text = textOf(event.content), exit = event.details?.exitCode;
+    const uids = [...text.matchAll(/"comment"\s*:\s*\{[^{}]*?"uid"\s*:\s*"([^"]+)"/g)].map((m) => m[1]);
+    const replies = calls.filter((call) => call.reply);
+    const refused = !uids.length && lone && calls.length === 1 && (exit === 4 || exit === 5 || /"error"\s*:\s*\{[^{}]*?"exit_code"\s*:\s*[45]\b/.test(text));
+    return { uids, calls: replies.map((call) => ({ reply: call.reply, outcome: uids.length ? "wrote" : refused ? "refused" : "unknown" })) };
+  }
   function mcpCalls(ctx, event) {
     if (!main(ctx))
       return [];
@@ -3839,7 +3879,7 @@ function createRefLearning(e) {
       return refGuardRefusal("shell" in call ? "shell" : "write", found);
     })(), LIMITS.refGuardMs)]).then(([, refused]) => refused);
   }
-  return { knownRefs, workspaceProject, tomlProject, callFolder, callProject, shellInvocation, failedResult, mcpCalls, learn, noteDelegateFolder, refGuard, adviseCall, takeAdvice, actorOf };
+  return { knownRefs, workspaceProject, tomlProject, callFolder, callProject, shellInvocation, failedResult, replyOutcomes, mcpCalls, learn, noteDelegateFolder, refGuard, adviseCall, takeAdvice, actorOf };
 }
 
 // core/settings.ts
@@ -4019,9 +4059,9 @@ function settingsReport(host, from, extra = []) {
 }
 var HOST_FACTS = {
   claude: { inboxPrefix: "cc", archive: { delegate: "agent-", lead: "" }, agentHook: { attention: "workspace-entries" } },
-  omp: { inboxPrefix: "omp", attentionHarness: "pi", archive: { delegate: "omp:", lead: "omp:" } },
+  omp: { inboxPrefix: "omp", defaultTeammate: true, attentionHarness: "pi", archive: { delegate: "omp:", lead: "omp:" } },
   opencode: { archive: { delegate: "opencode:", lead: "opencode:" } },
-  pi: { inboxPrefix: "pi", archive: { delegate: "pi:", lead: "pi:" } },
+  pi: { inboxPrefix: "pi", defaultTeammate: true, archive: { delegate: "pi:", lead: "pi:" } },
   dsh: { inboxPrefix: "dsh", attentionHarness: "pi", noTranscript: true },
   codex: { perHook: true, inboxPrefix: "codex", agentHook: { attention: "status-rows", directions: ["start", "end"] } },
   antigravity: { perHook: true, agentHook: { attention: "status-rows", directions: ["start"] } },
@@ -4254,7 +4294,7 @@ function statusText(view) {
   const held = view.hubOutage ? ` — ${heldHubOutageLine(view.hubOutage.parent)}` : "";
   const supplied = view.hook && view.hookHarness ? hookText(view.hook, view.hookHarness) : undefined;
   const delivery = view.inbox.delivery === "kata" && supplied ? supplied : DELIVERY[view.inbox.delivery ?? "per prompt"];
-  const inbox = view.inbox.address ? `${view.inbox.address} · ${delivery}${view.inbox.derived ? ` · this session's own address${derivedHint(view.inbox.address, view.teammate)}` : teammateHint(view.inbox.address, view.teammate)}` : `none — ${view.inbox.unconfirmed !== undefined ? `no session address: ${view.inbox.unconfirmed ? `Kata names the actor from ${view.inbox.unconfirmed}, not its daemon` : "Kata did not say where the actor comes from"}` : noInbox(view.inbox.none)}`;
+  const inbox = view.inbox.address ? `${view.inbox.address} · ${delivery}${view.inbox.derived ? ` · this session's own address${derivedHint(view.inbox.address, view.teammate)}` : view.teammateDefault ? derivedHint(view.inbox.address, view.teammate) : teammateHint(view.inbox.address, view.teammate)}` : `none — ${view.inbox.unconfirmed !== undefined ? `no session address: ${view.inbox.unconfirmed ? `Kata names the actor from ${view.inbox.unconfirmed}, not its daemon` : "Kata did not say where the actor comes from"}` : noInbox(view.inbox.none)}`;
   const counts = view.counts;
   const requests = !view.inbox.address ? "none" : view.inbox.delivery === "kata" ? supplies(view.hook) || !supplied ? "Kata supplies the inbox, without this plugin's actor filter" : supplied : view.inbox.delivery === "failed" ? `read failed${view.inbox.code ? `: ${view.inbox.code}` : ""}` : !counts ? "not read yet" : !counts.trusted && !counts.foreign ? "none" : [`${counts.trusted} trusted`, ...counts.foreign ? [others(counts.foreign)] : []].join(" · ");
   const from = view.contractSource ? ` from ${view.contractSource}` : "";
@@ -4269,7 +4309,7 @@ function statusText(view) {
   const rows = [
     ["workspace", where + held],
     ["actor", view.actor === undefined ? `unknown${view.actorError ? ` (${firstLine(view.actorError)})` : ""}` : view.actorLocal ? `${view.actor} (not confirmed by Kata yet)` : view.actor],
-    ["teammate", view.teammate || "none"],
+    ["teammate", view.teammate ? `${view.teammate}${view.teammateDefault ? " (default)" : ""}` : "none"],
     ["inbox", inbox],
     ["refs", view.refs.length ? view.refs.join(", ") : "none"],
     ["contract", contract],
@@ -4417,6 +4457,7 @@ function createSessionView(e) {
       actorError: identity.error,
       actorLocal: identity.who !== undefined && e.actorConfirmed(currentId()) !== identity.who,
       teammate: e.teammate(),
+      ...e.teammateImplicit() ? { teammateDefault: true } : {},
       inbox,
       refs: candidateRefs(),
       counts: read?.counts,
@@ -5092,7 +5133,8 @@ function replyOf(value) {
   const reply = str(event.issue_short_id), target = str(event.related_issue_short_id), project = str(event.project_name) || undefined;
   if (!KINDS.has(kind) || !targetUid || !replyUid || !reply || !target)
     return;
-  return { id: event.event_id, actor: str(event.actor), teammate: str(payload.teammate), attributed: str(event.attributed_teammate) || str(payload.attributed_teammate), kind, body: str(payload.body), replyUid, targetUid, targetShort: target, targetIssue: qualify(target, project), replyIssue: qualify(reply, project) };
+  const made = typeof event.hlc_physical_ms === "number" ? event.hlc_physical_ms : Date.parse(str(event.created_at));
+  return { id: event.event_id, at: Number.isFinite(made) ? made : undefined, actor: str(event.actor), teammate: str(payload.teammate), attributed: str(event.attributed_teammate) || str(payload.attributed_teammate), kind, body: str(payload.body), replyUid, targetUid, targetShort: target, targetIssue: qualify(target, project), replyIssue: qualify(reply, project) };
 }
 function isVerdict(reply, target, lead) {
   if (isReport(reply.body) || isExitNote(reply.body))
@@ -5107,6 +5149,7 @@ var withSuffix = (handle) => handle && handleSuffix(handle) ? handle : undefined
 function createVerdicts(deps) {
   const authors = new Map, handles = new Map, failures = new Map;
   const handed = new Map;
+  const ownReplies = [], hidden = new Map;
   let timer, misses = 0, epoch = 0;
   let polledAt, running, queued, head;
   function arm() {
@@ -5125,6 +5168,58 @@ function createVerdicts(deps) {
         head = undefined;
     });
     head = { session, ready };
+  }
+  function expire() {
+    const now = deps.now();
+    for (let i = ownReplies.length - 1;i >= 0; i--)
+      if (now - ownReplies[i].at > LIMITS.ownReplyMs)
+        ownReplies.splice(i, 1);
+    for (const [uid, at] of hidden)
+      if (now - at > LIMITS.ownReplyMs)
+        hidden.delete(uid);
+  }
+  function ownReply(target, run) {
+    expire();
+    ownReplies.push({ target: target.trim(), run, at: deps.now() });
+  }
+  function settleOwnReplies(run, outcome) {
+    expire();
+    const now = deps.now();
+    for (const uid of outcome.uids)
+      hidden.set(uid, now);
+    for (const target of outcome.refused) {
+      const at = ownReplies.findIndex((record) => record.run === run && record.target === target.trim());
+      if (at >= 0)
+        ownReplies.splice(at, 1);
+    }
+    let drop = outcome.uids.length;
+    for (let i = 0;i < ownReplies.length && drop > 0; i++)
+      if (ownReplies[i].run === run) {
+        ownReplies.splice(i, 1);
+        i--;
+        drop--;
+      }
+  }
+  function ownMade(reply) {
+    if (reply.kind !== "reply" || reply.teammate)
+      return false;
+    expire();
+    if (hidden.has(reply.replyUid))
+      return true;
+    if (!ownReplies.length)
+      return false;
+    const uid = reply.targetUid.toLowerCase(), handle = handles.get(reply.targetUid);
+    const at = ownReplies.findIndex(({ target, at }) => {
+      if (reply.at !== undefined && reply.at < at)
+        return false;
+      const tail = target.toLowerCase().split(":").pop();
+      return target === handle || tail.length >= 4 && uid.endsWith(tail) || uid === tail || target === reply.targetShort;
+    });
+    if (at < 0)
+      return false;
+    ownReplies.splice(at, 1);
+    hidden.set(reply.replyUid, deps.now());
+    return true;
   }
   function keepHandles(shown) {
     for (const comment of Array.isArray(shown?.comments) ? shown.comments : []) {
@@ -5228,7 +5323,7 @@ function createVerdicts(deps) {
           if (deps.session() !== session)
             return false;
           const delegate = target && target.author === mine ? names.get(target.teammate) : undefined;
-          if (delegate && !handed.has(reply.replyUid) && isVerdict(reply, target, deps.leadTeammate())) {
+          if (delegate && !handed.has(reply.replyUid) && !ownMade(reply) && isVerdict(reply, target, deps.leadTeammate())) {
             const targetHandle = commentHandle(shortIdOf(reply.targetIssue), reply.targetUid, withSuffix(handles.get(reply.targetUid))), replyHandle = commentHandle(shortIdOf(reply.replyIssue), reply.replyUid, withSuffix(handles.get(reply.replyUid)));
             const text = verdictText({
               of: delegate,
@@ -5324,7 +5419,7 @@ function createVerdicts(deps) {
     for (let pending = [head?.ready, running?.done, queued?.done].filter(Boolean);pending.length; pending = [running?.done, queued?.done].filter(Boolean))
       await Promise.all(pending);
   }
-  return { arm, poll, stop, idle };
+  return { arm, poll, stop, idle, ownReply, settleOwnReplies };
 }
 
 // core/lead-verdicts.ts
@@ -5364,8 +5459,9 @@ function createLeadVerdicts(d) {
 var LEAD_RECIPIENT = "lead";
 var EMPTY = digest("");
 var PLAN_CLEARED = "The current Kata plan has been cleared; earlier plan messages no longer apply.";
+var openingLine = (text) => text?.split(/\r?\n/).map((line) => line.trim()).find((line) => line && !line.startsWith("/"));
 function createLedger(now) {
-  let reminders = 0, progressed = true, forgotAll = 0, told = {}, inbox = {};
+  let reminders = 0, progressed = true, opening, forgotAll = 0, told = {}, inbox = {};
   const forgot = new Map;
   const heldOf = (recipient) => told[recipient] ??= {};
   return {
@@ -5451,20 +5547,25 @@ function createLedger(now) {
     progress() {
       progressed = true;
     },
-    input() {
+    get opening() {
+      return opening;
+    },
+    input(text) {
       reminders = 0;
       progressed = true;
+      opening ??= openingLine(text);
     },
     saved() {
       const marks = Object.fromEntries(Object.entries(inbox).filter(([, value]) => value.polledAt !== undefined || value.delivered !== undefined));
       const held = Object.fromEntries(Object.entries(told).filter(([, value]) => Object.keys(value).length));
-      if (!reminders && progressed && !Object.keys(held).length && !Object.keys(marks).length)
+      if (!reminders && progressed && !opening && !Object.keys(held).length && !Object.keys(marks).length)
         return;
-      return { ...reminders ? { reminders } : {}, ...progressed ? {} : { progressed: false }, ...Object.keys(held).length ? { told: structuredClone(held) } : {}, ...Object.keys(marks).length ? { inbox: structuredClone(marks) } : {} };
+      return { ...opening ? { opening } : {}, ...reminders ? { reminders } : {}, ...progressed ? {} : { progressed: false }, ...Object.keys(held).length ? { told: structuredClone(held) } : {}, ...Object.keys(marks).length ? { inbox: structuredClone(marks) } : {} };
     },
     load(saved) {
       reminders = typeof saved?.reminders === "number" ? saved.reminders : 0;
       progressed = saved?.progressed !== false;
+      opening = typeof saved?.opening === "string" && saved.opening ? saved.opening : undefined;
       told = structuredClone(saved?.told ?? {});
       inbox = structuredClone(saved?.inbox ?? {});
     },
@@ -5484,6 +5585,7 @@ function createLedger(now) {
     reset() {
       reminders = 0;
       progressed = true;
+      opening = undefined;
       told = {};
       inbox = {};
     }
@@ -5492,6 +5594,8 @@ function createLedger(now) {
 
 // core/session-inbox.ts
 var followerArgv = (executable, cwd, scope, cursor) => [executable, "events", "--tail", "--json", ...scope.workspace ? ["--workspace", cwd] : [], ...scope.args, ...cursor ? ["--last-event-id", String(cursor)] : []];
+var addressSlug = (name) => name.toLowerCase().replace(/[^a-z0-9._-]/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 24) || "session";
+var sessionName = (prefix, path, cwd, id) => `${prefix}-${addressSlug(path.basename(path.resolve(cwd)))}-${digest(id).slice(0, 6)}`;
 function createSessionInbox(e) {
   const contractSourceSetting = () => {
     const value = e.setting("KATA_CONTRACT_SOURCE")?.trim();
@@ -5531,7 +5635,6 @@ function createSessionInbox(e) {
     const mode = inboxMode();
     return mode.kind === "session" ? mode.user : undefined;
   }
-  const addressSlug = (name) => name.toLowerCase().replace(/[^a-z0-9._-]/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 24) || "session";
   async function deriveInbox(job, ctx) {
     const prefix = e.sessionInbox(), id = sessionIdOf(ctx);
     if (!main(ctx) || !prefix || !id || setting("KATA_INBOX_USER") || derived?.sid === id)
@@ -5553,7 +5656,7 @@ function createSessionInbox(e) {
         deriveWhy = { sid: id, source: source === "daemon" ? "" : source ?? "" };
       return;
     }
-    const name = setting("KATA_TEAMMATE") || `${prefix}-${addressSlug(platform.path.basename(platform.path.resolve(ctx.cwd)))}-${digest(id).slice(0, 6)}`;
+    const name = setting("KATA_TEAMMATE") || sessionName(prefix, platform.path, ctx.cwd, id);
     const address = `${who}/${name}`;
     derived = { sid: id, address };
     signals.derived = address;
@@ -6254,7 +6357,7 @@ function createDelegates(env) {
       const workspace = scope.workspace;
       const shown = await env.kata.show(job, scope.parent, workspace);
       const actor = await env.guard.actor(job, workspace, scope.parent);
-      const own = [scope.leadTeammate ?? "", scope.teammate ?? ""];
+      const own = [scope.leadTeammate ?? "", scope.teammate ?? "", ...scope.leadImplicit ? [""] : []];
       const foreign = (c) => heldBy(c.metadata) || !!c.owner && (c.owner !== actor || !own.includes(teammateOf(c)));
       const tasks = tasksOf((shown.children ?? []).filter((c) => c.status === "open"), scope.parent, { delegated: foreign, holder: (c) => heldBySession(c, scope.leadSession ? [scope.leadSession] : []) });
       return { tasks: unparked(tasks), parent: scope.parent, workspace, label: scope.label, auto: false, local: false };
@@ -6264,12 +6367,12 @@ function createDelegates(env) {
     const plan = env.plan.current();
     return { tasks: unparked(plan.tasks), parent: plan.parent, workspace: plan.workspace, label: plan.label, auto: plan.auto, local: !!plan.local, former: env.plan.parentAliases() };
   }
-  async function reserve(job, found, which, workspace, leadTeammate, text) {
+  async function reserve(job, found, which, workspace, leadTeammate, leadImplicit, text) {
     if (!found.ticket)
       return;
     let ticket;
     try {
-      ticket = await env.guard.owned(job, found.ref, workspace, { mayClaim: "check", who: { ...leadTeammate === undefined ? undefined : { teammate: leadTeammate }, ticket: true } });
+      ticket = await env.guard.owned(job, found.ref, workspace, { mayClaim: "check", who: { ...leadTeammate === undefined ? undefined : { teammate: leadTeammate }, ...leadImplicit ? { implicit: true } : {}, ticket: true } });
     } catch (error) {
       if (isUnusable(error))
         throw error;
@@ -6281,14 +6384,14 @@ function createDelegates(env) {
     found.title ??= ticket.title;
   }
   const missing = new Set;
-  async function resolveChecked(job, text, src, held, projects, which, leadTeammate, unresolved, run) {
+  async function resolveChecked(job, text, src, held, projects, which, leadTeammate, leadImplicit, unresolved, run) {
     const ignore = new Set, present = new Set;
     for (;; ) {
       let found;
       try {
         found = resolveSpawn(text, src, held, projects, which, env.wording, ignore, env.workflow && run !== undefined ? (ref) => held.get(ref) === run : undefined);
         if (found.ticket && found.ref)
-          await reserve(job, found, which, src.workspace, leadTeammate, text);
+          await reserve(job, found, which, src.workspace, leadTeammate, leadImplicit, text);
       } catch (error) {
         if (!(error instanceof Refusal))
           throw error;
@@ -6349,7 +6452,7 @@ function createDelegates(env) {
         const unresolved = new Set;
         for (const [index, text] of texts.entries()) {
           const which = `Task ${index + 1}`;
-          const { wait, ...found } = await resolveChecked(job, text, src, held, projects, which, scope.leadTeammate, unresolved, scope.run);
+          const { wait, ...found } = await resolveChecked(job, text, src, held, projects, which, scope.leadTeammate, scope.leadImplicit, unresolved, scope.run);
           if (wait) {
             reserved.push({ wait: true });
             continue;
@@ -6419,7 +6522,7 @@ function createDelegates(env) {
     const { parent, auto } = env.plan.current();
     return parent && namesPlanParent(parent, env.plan.parentAliases(), named.ref) ? { ref: parent, auto: !!auto } : undefined;
   };
-  const scopeOf = (r) => ({ parent: r.parent, workspace: r.workspace, label: r.parentLabel, leadTeammate: r.leadTeammate, teammate: r.teammate, leadSession: r.leadSessionId });
+  const scopeOf = (r) => ({ parent: r.parent, workspace: r.workspace, label: r.parentLabel, leadTeammate: r.leadTeammate, leadImplicit: r.leadImplicit, teammate: r.teammate, leadSession: r.leadSessionId });
   async function untrackedAtSpawn(id, within = NO_JOB) {
     try {
       return await env.serial(async (job) => {
@@ -6548,7 +6651,7 @@ function createDelegates(env) {
       const projects = await env.kata.projectNames(job, src.workspace);
       const unresolved = new Set;
       try {
-        found = await resolveChecked(job, r.text, src, taken(r), projects, THE_TASK, r.leadTeammate, unresolved, r.run);
+        found = await resolveChecked(job, r.text, src, taken(r), projects, THE_TASK, r.leadTeammate, r.leadImplicit, unresolved, r.run);
       } catch (error) {
         if (!(error instanceof Refusal))
           throw error;
@@ -6621,7 +6724,7 @@ function createDelegates(env) {
     r.restore = before;
     if (retake) {
       try {
-        issue = await env.guard.owned(job, ref, cwd, { mayClaim: true, who: { teammate: r.leadTeammate, ticket: r.ticket } });
+        issue = await env.guard.owned(job, ref, cwd, { mayClaim: true, who: { teammate: r.leadTeammate, ...r.leadImplicit ? { implicit: true } : {}, ticket: r.ticket } });
       } catch (error) {
         r.restore = restoreBefore;
         throw error;
@@ -7473,6 +7576,7 @@ ${newer}` : cut(r.held);
     sessionId: r.sessionId,
     leadSessionId: r.leadSessionId,
     leadTeammate: r.leadTeammate,
+    ...r.leadImplicit ? { leadImplicit: true } : {},
     leadInbox: r.leadInbox,
     teammate: r.teammate,
     text,
@@ -7493,7 +7597,7 @@ ${newer}` : cut(r.held);
   }
   return {
     apply,
-    start: (host, within = NO_JOB) => apply({ type: "started", leadTeammate: env.teammate(), leadInbox: env.inbox.address(), teammate: teammateFor(host.id, host.leadSessionId, host.name), archiveId: archiveId(env.namespace, host.sessionId), ...host }, within),
+    start: (host, within = NO_JOB) => apply({ type: "started", leadTeammate: env.teammate(), ...env.teammateImplicit() ? { leadImplicit: true } : {}, leadInbox: env.inbox.address(), teammate: teammateFor(host.id, host.leadSessionId, host.name), archiveId: archiveId(env.namespace, host.sessionId), ...host }, within),
     check,
     reservedFor: (call) => reservations.get(call)?.slice(),
     markerBinds(text) {
@@ -8100,13 +8204,42 @@ function createSettlement(deps) {
       }
     }
   }
+  async function markEnded(job, binding, shown, open) {
+    const { parent, workspace, sessionId } = binding, keys = sessionParentKeys(namespace);
+    if (!sessionId)
+      return;
+    let issue = await owned(job, parent, workspace, { revision: shown.issue.revision, silent: true, who: { parent: true } });
+    const meta = issue.metadata ?? {};
+    const again = meta[keys.ended] === sessionId;
+    const marks = again ? String(meta[keys.endedMarks] ?? "").split(",").filter(Boolean) : [];
+    const labelled = hasLabel(shown.issue, NEEDS_REVIEW);
+    if (!again) {
+      if (!labelled)
+        marks.push("label");
+      const attention = meta[META.attention];
+      if (attention === undefined || attention === "ok")
+        marks.push("attention");
+    }
+    issue = await deps.work(job, parent, keys.endedMarks, marks.join(",") || undefined, workspace, issue);
+    issue = await deps.work(job, parent, keys.ended, sessionId, workspace, issue);
+    if (!labelled)
+      await kata.run(job, reviewLabelArgs(parent), workspace);
+    if (marks.includes("attention") && issue.metadata?.[META.attentionMsg] !== endedParentAttention) {
+      issue = (await kata.show(kata.fresh(job), parent, workspace)).issue;
+      issue = await deps.work(job, parent, META.attention, "needs-human", workspace, issue);
+      issue = await deps.work(job, parent, META.attentionMsg, endedParentAttention, workspace, issue);
+    }
+    const names = open.map((c) => ({ ref: qualifiedRef(c, parent), title: c.title }));
+    await kata.run(job, ["comment", parent, "--idempotency-key", `${namespace}-session-end:${digest(shown.issue.uid, sessionId, ...names.map((n) => n.ref).sort())}`, "--body", endedParentComment(namespace, sessionId, names)], workspace);
+  }
   async function auditAutoParents(job, ending) {
     parentDone.clear();
     for (const binding of autoParents.values()) {
       const { parent, workspace } = binding;
       let decision, initial, revision = -1;
       try {
-        if (deps.delegatesRunning())
+        const running = deps.delegatesRunning();
+        if (running && !ending)
           return;
         initial = await kata.show(job, parent, workspace);
         if (initial.issue.status === "closed" || !isAutomaticParent(namespace, initial.issue, binding.sessionId, binding.auto)) {
@@ -8115,8 +8248,23 @@ function createSettlement(deps) {
           continue;
         }
         const children = initial.children ?? [];
+        const open = children.filter((c) => c.status !== "closed");
+        if (ending && open.length) {
+          try {
+            await markEnded(job, binding, initial, open);
+            parentDone.add(parent);
+          } catch (error) {
+            debug(error);
+            if (!isUnusable(error))
+              parentDone.add(parent);
+          }
+          continue;
+        }
+        if (running)
+          continue;
         const reportsOnly = ending && !children.length && (initial.comments ?? []).some((c) => isReport(c.body));
-        if (!children.length && !reportsOnly || children.some((c) => c.status !== "closed")) {
+        const neverPlanned = ending && !children.length && !reportsOnly;
+        if (!children.length && !ending || open.length) {
           parentDone.add(parent);
           continue;
         }
@@ -8125,7 +8273,7 @@ function createSettlement(deps) {
           continue;
         }
         const proven = provenWork(children);
-        decision = await owned(job, parent, workspace, { revision: initial.issue.revision, silent: true });
+        decision = await owned(job, parent, workspace, { revision: initial.issue.revision, silent: true, who: { parent: true } });
         revision = initial.issue.revision;
         const closedTimes = proven.map((c) => Date.parse(c.closed_at ?? ""));
         if (closedTimes.some((time) => !Number.isFinite(time)))
@@ -8220,7 +8368,10 @@ function createSettlement(deps) {
           continue;
         }
         let verdict, basis;
-        if (reportsOnly) {
+        if (neverPlanned) {
+          verdict = ["--wontfix"];
+          basis = "";
+        } else if (reportsOnly) {
           verdict = ["--wontfix"];
           basis = "It held no proven work, only the reports of untracked subagent runs, so it is closed as wontfix, not as done.";
         } else if (!proven.length && movedTo(namespace, initial.issue)) {
@@ -8255,14 +8406,14 @@ function createSettlement(deps) {
           continue;
         if (final.issue.revision !== revision || finalChildren.length !== children.length || finalChildren.some((c) => c.status !== "closed" || !children.some((old) => old.uid === c.uid && old.revision === c.revision)))
           continue;
-        await close(job, ["close", parent, "--if-match", String(final.issue.revision), "--idempotency-key", `${namespace}-parent-close:${parent}:${final.issue.revision}`, "--message", `${namespace.toUpperCase()} session ${binding.sessionId}: ${finalChildren.length ? `all ${finalChildren.length} child issues are closed in Kata` : "it has no child issues"} and delegated work has settled. ${basis}`, ...verdict], workspace);
+        await close(job, ["close", parent, "--if-match", String(final.issue.revision), "--idempotency-key", `${namespace}-parent-close:${parent}:${final.issue.revision}`, "--message", neverPlanned ? endedEmptyParent(namespace, binding.sessionId) : `${namespace.toUpperCase()} session ${binding.sessionId}: ${finalChildren.length ? `all ${finalChildren.length} child issues are closed in Kata` : "it has no child issues"} and delegated work has settled. ${basis}`, ...verdict], workspace);
         parentDone.add(parent);
       } catch (error) {
         debug(error);
         if (isKataCode(error, "sibling_throttle"))
           continue;
         try {
-          const live = await owned(kata.fresh(job), parent, workspace, { silent: true });
+          const live = await owned(kata.fresh(job), parent, workspace, { silent: true, who: { parent: true } });
           if (decision && live.revision !== revision) {
             schedule();
             continue;
@@ -8602,11 +8753,16 @@ function createIssueGuard(deps) {
     const holder = !who?.delegate && !who?.takeover && !who?.ticket && lead ? heldBySession(issue, session.ownSessions) : undefined;
     if (holder)
       throw new HoldRefused(...ownership.held(ref, holder, deps.retryTakeover));
-    const teammate = who?.teammate ?? session.teammate;
+    const configured = setting("KATA_REF");
+    const parental = lead && !who?.delegate && (!!who?.parent || !!session.parent && sameRef(session.parent, ref) || !!configured && sameRef(configured, ref));
+    const teammate = parental ? "" : who?.teammate ?? session.teammate;
     if (issue.status !== "open" && !(allowClosed && issue.status === "closed"))
       throw new OwnershipRefused(ownership.closed(ref));
     const assignedTeammate = teammateOf(issue);
     const pageAssigned = (i) => i.status === "open" && !!i.owner && i.owner !== currentActor && (!teammateOf(i) || teammateOf(i) === teammate) && lead && !who?.delegate && releaseTakesTeammate(kata.release()?.version);
+    const implicitLead = !who?.delegate && (!!who?.implicit || !!session.implicitTeammate && lead && (!who?.teammate || who.teammate === session.teammate));
+    const releasedItem = (i) => typeof i.metadata?.[META.phase] === "string" && (!i.metadata?.[SESSION_KEY] || !!who?.takeover);
+    const sameTeammate = (i) => parental || teammateOf(i) === teammate || implicitLead && (!teammateOf(i) || releasedItem(i) && !!session.defaultName?.(teammateOf(i))) && !delegates.heldBy(i.metadata);
     const hint = async (i) => {
       const qualified = silent ? undefined : i.qualified_id || await kata.qualify(job, i, cwd, ref).catch(() => {
         return;
@@ -8615,11 +8771,11 @@ function createIssueGuard(deps) {
         deps.hinted(qualified);
       return ownership.claimHint(ref, i.owner, teammate && teammateOf(i) !== teammate ? { key: META.teammate, value: teammate } : undefined);
     };
-    if (assignedTeammate !== teammate && (issue.owner || assignedTeammate))
+    if (!sameTeammate(issue) && (issue.owner || assignedTeammate))
       throw new OwnershipRefused(ownership.teammate(ref, assignedTeammate, teammate), pageAssigned(issue) ? await hint(issue) : "");
     const claimedNow = !issue.owner && mayClaim === true;
     if (claimedNow) {
-      await kata.run(job, ["claim", ref, "--if-unowned"], cwd);
+      await kata.run(job, ["claim", ref, "--if-unowned"], cwd, parental ? { bare: true } : undefined);
       issue = (await kata.show(job, ref, cwd)).issue;
       if (issue.status !== "open" && !(allowClosed && issue.status === "closed") || issue.owner !== currentActor)
         throw new OwnershipRefused(ownership.lost(ref, currentActor));
@@ -8628,11 +8784,13 @@ function createIssueGuard(deps) {
     }
     const unclaimed = mayClaim === "check" && !issue.owner;
     const heldNow = !who?.delegate && lead && delegates.heldBy(issue.metadata);
-    if (issue.status !== "open" && !(allowClosed && issue.status === "closed") || !unclaimed && (issue.owner !== currentActor || teammateOf(issue) !== teammate) || heldNow) {
+    if (issue.status !== "open" && !(allowClosed && issue.status === "closed") || !unclaimed && (issue.owner !== currentActor || !sameTeammate(issue)) || heldNow) {
       throw new (heldNow ? HoldRefused : OwnershipRefused)(ownership.notOwned(ref, currentActor, teammate), pageAssigned(issue) && !heldNow ? await hint(issue) : "");
     }
     if (!Number.isInteger(issue.revision) || issue.revision < 0)
       throw new OwnershipRefused(ownership.noRevision(ref));
+    if (mayClaim === true && !parental && teammate && implicitLead && releasedItem(issue) && teammateOf(issue) && teammateOf(issue) !== teammate)
+      issue = await work(job, ref, META.teammate, teammate, cwd, issue);
     if (mayClaim === true)
       issue = await keepClaim(job, ref, cwd, issue, claimedNow);
     return issue;
@@ -8701,6 +8859,11 @@ var itemKey = (item) => `${item.phase}\x00${item.content}`;
 var needsParent = (contents) => contents.some((content) => !itemTicket(content));
 var givenBody = (body) => typeof body === "string" && body.trim() ? body.trim() : undefined;
 var TICKET = { ticket: true };
+function firstTaskTitle(request) {
+  const contents = [...(request.list ?? []).flatMap((p) => p.items ?? []), ...request.items ?? [], ...request.task ? [request.task] : []];
+  return contents.map((content) => content.split(/\r?\n/).map((line) => line.trim()).find(Boolean)).find((line) => line && !itemTicket(line));
+}
+var sessionTitle = (namespace, sessionId) => `${namespace} session ${sessionId.replace(/[^a-z0-9]/gi, "").slice(-8) || sessionId}`;
 function createPlanOps(d) {
   const { namespace, state, kata, debug, path, memory, issues: { owned, work } } = d;
   const keys = sessionParentKeys(namespace);
@@ -8739,26 +8902,28 @@ function createPlanOps(d) {
   function parentSources(ctx, initRef, assigned = { ref: state.assignedRef, workspace: state.plan.workspace }) {
     return { path, cwd: ctx.cwd, project: state.cwdProject, assigned, explicit: d.configuredRef(), initRef, stored: state.plan.parent ? { parent: state.plan.parent, workspace: state.plan.workspace } : undefined };
   }
-  async function createAutomaticParent(job, sessionId, title, where, workspace, teammate, body, delegated = false, scope) {
+  const parentTitle = (request, sessionId, sessionName) => (request.message?.trim() || sessionName?.trim() || firstTaskTitle(request) && `Todo plan: ${firstTaskTitle(request)}` || d.firstRequest() || sessionTitle(namespace, sessionId)).slice(0, TITLE_MAX);
+  async function createAutomaticParent(job, sessionId, title, where, workspace, body, delegated = false, scope) {
     const args = [
       ...where.project ? ["--project", where.project] : [],
       ...where.label ? ["--label", where.label] : [],
       "--body",
       body ?? planParentBody(namespace, sessionId),
-      ...teammate !== undefined ? ["--teammate", teammate] : [],
       "--meta",
       `${keys.session}=${sessionId}`,
       "--meta",
       `${keys.workspace}=${workspace}`,
-      ...delegated ? ["--meta", `${keys.title}=${title}`, ...title === NAMELESS_PLAN_TITLE ? ["--meta", `${keys.titled}=true`] : []] : [],
+      ...delegated ? ["--meta", `${keys.title}=${title}`, ...title === sessionTitle(namespace, sessionId) ? ["--meta", `${keys.titled}=true`] : []] : [],
       "--label",
       keys.label,
+      "--label",
+      SESSION_PARENT_LABEL,
       "--",
       title
     ];
     let key = `${namespace}-session:${sessionId}${scope ? `:in:${scope}` : ""}`;
     for (const spent = new Set;; ) {
-      const created = await d.keyedCreate(job, key, args, workspace);
+      const created = await d.keyedCreate(job, key, args, workspace, false, true);
       const past = "deleted" in created ? created.deleted : created.issue.status === "closed" ? created.issue.uid : undefined;
       if (past === undefined)
         return created;
@@ -8771,11 +8936,41 @@ function createPlanOps(d) {
       key = `${namespace}-session:${sessionId}:after:${past}`;
     }
   }
-  async function markAutomaticParent(job, ref, cwd, decision, attention = true) {
+  async function markAutomaticParent(job, ref, cwd, decision, attention = true, request) {
     if (decision.metadata?.[keys.auto] === undefined)
       decision = await work(job, ref, keys.auto, true, cwd, decision);
     if (attention && decision.metadata?.[META.attention] === undefined)
-      await work(job, ref, META.attention, "ok", cwd, decision);
+      decision = await work(job, ref, META.attention, "ok", cwd, decision);
+    if (attention && decision.metadata?.[keys.ended] !== undefined && decision.metadata[keys.ended] === d.currentId())
+      decision = await takeBackEnd(job, ref, cwd, decision);
+    try {
+      if (!hasLabel(decision, SESSION_PARENT_LABEL))
+        await kata.run(job, ["label", "add", ref, SESSION_PARENT_LABEL], cwd);
+      if (OLD_FALLBACK_TITLE.test(decision.title)) {
+        const id = d.currentId();
+        const better = id ? parentTitle({ ...request, list: [...request?.list ?? [], { phase: "", items: state.plan.tasks.filter((t) => !t.ticket).map((t) => t.content) }], message: undefined }, id, d.sessionName()) : undefined;
+        if (better && better !== decision.title)
+          await kata.run(job, ["edit", ref, "--title", better], cwd);
+      }
+    } catch (error) {
+      debug(error);
+    }
+  }
+  async function takeBackEnd(job, ref, cwd, decision) {
+    try {
+      const marks = String(decision.metadata?.[keys.endedMarks] ?? "").split(",");
+      if (marks.includes("label") && hasLabel(decision, NEEDS_REVIEW)) {
+        await kata.run(job, ["label", "rm", ref, NEEDS_REVIEW], cwd);
+        decision = (await kata.show(kata.fresh(job), ref, cwd)).issue;
+      }
+      if (marks.includes("attention") && decision.metadata?.[META.attention] === "needs-human" && decision.metadata?.[META.attentionMsg] === endedParentAttention)
+        decision = await clearAttention(job, ref, cwd, decision);
+      decision = await work(job, ref, keys.ended, undefined, cwd, decision);
+      decision = await work(job, ref, keys.endedMarks, undefined, cwd, decision);
+    } catch (error) {
+      debug(error);
+    }
+    return decision;
   }
   async function ensureParent(job, request, ctx) {
     const choice = await decidePlanParent({
@@ -8811,7 +9006,7 @@ function createPlanOps(d) {
       }
       if (state.plan.parent) {
         if (decision && decision.status !== "closed")
-          await markAutomaticParent(job, state.plan.parent, state.plan.workspace, decision);
+          await markAutomaticParent(job, state.plan.parent, state.plan.workspace, decision, true, request);
         return state.plan.parent;
       }
     }
@@ -8823,12 +9018,12 @@ function createPlanOps(d) {
     const sessionId = sessionIdOf(ctx);
     if (typeof sessionId !== "string" || !sessionId.trim())
       throw new Error(noSessionIdLine());
-    const title = (request.message?.trim() || d.sessionName() || `Todo plan: ${(request.list ?? []).map((p) => p.phase).join(", ") || "tasks"}`).slice(0, TITLE_MAX);
+    const title = parentTitle(request, sessionId, d.sessionName());
     const cwd = moved?.folder ?? path.resolve(ctx.cwd);
     let where, created;
     try {
       where = moved ? {} : await d.destination(job, cwd);
-      created = await createAutomaticParent(job, sessionId, title, where, cwd, undefined, givenBody(request.body), !!request.delegated, moved && `${moved.project}${state.plan.parent ? `:from:${state.plan.parent}` : ""}`);
+      created = await createAutomaticParent(job, sessionId, title, where, cwd, givenBody(request.body), !!request.delegated, moved && `${moved.project}${state.plan.parent ? `:from:${state.plan.parent}` : ""}`);
     } catch (error) {
       if (moved || !isUnusable(error))
         throw error;
@@ -8837,7 +9032,7 @@ function createPlanOps(d) {
       return;
     }
     const { ref } = created;
-    await markAutomaticParent(job, ref, cwd, await owned(job, ref, cwd, { mayClaim: true, revision: created.issue.revision }));
+    await markAutomaticParent(job, ref, cwd, await owned(job, ref, cwd, { mayClaim: true, revision: created.issue.revision, who: { parent: true } }));
     await beforeBind?.(ref);
     d.setParent({ parent: ref, workspace: cwd, sessionId, auto: true, label: where.label });
     return ref;
@@ -8897,11 +9092,11 @@ function createPlanOps(d) {
     const shown = await kata.show(job, old, workspace);
     if (shown.issue.status !== "open" || (shown.children ?? []).some((c) => c.status !== "closed" || !NO_PROOF_REASONS.has(c.closed_reason ?? "")))
       return;
-    const decision = await owned(job, old, workspace, { revision: shown.issue.revision });
+    const decision = await owned(job, old, workspace, { revision: shown.issue.revision, who: { parent: true } });
     await kata.run(job, ["close", old, "--if-match", String(decision.revision), "--wontfix", "--message", movedPlanClose(by)], workspace);
     d.dropAutoParent(old);
   }
-  return { flagKey, noteKey, note, unflag, inPlan, localTask, clearAttention, settleTicket, parentSources, createAutomaticParent, markAutomaticParent, ensureParent, newAutomaticParent, planFolder, movePlan };
+  return { flagKey, noteKey, note, unflag, inPlan, localTask, clearAttention, settleTicket, parentSources, parentTitle, createAutomaticParent, markAutomaticParent, ensureParent, newAutomaticParent, planFolder, movePlan };
 }
 
 // core/plan-copies.ts
@@ -8928,7 +9123,7 @@ var entryName = (namespace, kind) => `io.kata.${namespace}.${kind}`;
 var snapshotEntry = (namespace) => entryName(namespace, "state");
 var SNAPSHOT_VERSION = 1;
 var withoutUrl = ({ url: _url, ...task }) => task;
-function encodeSnapshot({ sessionId, ownSessions, plan, named, deletedParent, planned, settlement, delegates, lead, verdicts, unqualified, hinted, native }) {
+function encodeSnapshot({ sessionId, ownSessions, plan, named, deletedParent, planned, settlement, delegates, lead, verdicts, unqualified, hinted, native, teammate }) {
   return {
     version: SNAPSHOT_VERSION,
     sessionId,
@@ -8943,7 +9138,8 @@ function encodeSnapshot({ sessionId, ownSessions, plan, named, deletedParent, pl
     ...verdicts !== undefined ? { verdicts } : {},
     ...unqualified?.length ? { unqualified: structuredClone([...unqualified]) } : {},
     ...hinted?.length ? { hinted: [...hinted] } : {},
-    ...native ? { native } : {}
+    ...native ? { native } : {},
+    ...teammate ? { teammate } : {}
   };
 }
 function decodeSnapshot(snapshot) {
@@ -8952,6 +9148,7 @@ function decodeSnapshot(snapshot) {
     named: structuredClone(snapshot?.named ?? []),
     deletedParent: typeof snapshot?.deletedParent === "string" ? snapshot.deletedParent : undefined,
     planned: snapshot?.planned === true,
+    teammate: typeof snapshot?.teammate === "string" && snapshot.teammate ? snapshot.teammate : undefined,
     lead: snapshot?.lead,
     verdicts: typeof snapshot?.verdicts === "number" ? snapshot.verdicts : undefined,
     unqualified: Array.isArray(snapshot?.unqualified) ? snapshot.unqualified.filter((u) => typeof u?.ref === "string" && typeof u?.workspace === "string").map((u) => ({ ref: u.ref, workspace: u.workspace, ...typeof u.tries === "number" ? { tries: u.tries } : {}, ...u.hinted ? { hinted: true } : {} })) : [],
@@ -10157,6 +10354,7 @@ var newState = (workspace) => ({
   hubOutage: undefined,
   boundAgent: undefined,
   sessionTeammate: undefined,
+  leadTeammate: undefined,
   assignedRef: undefined,
   assignedBinding: undefined,
   assignedTitle: undefined,
@@ -10812,6 +11010,7 @@ function resolved2(given) {
     settingsReport: () => settings.report(),
     attentionHarness: facts.attentionHarness,
     noTranscript: !!facts.noTranscript,
+    hostTeammate: facts.defaultTeammate ? facts.inboxPrefix : undefined,
     sessionInbox: () => facts.inboxPrefix && (!switched || settings.on("sessionInbox")) && (given.sessionInbox?.() ?? true) ? facts.inboxPrefix : undefined
   };
 }
@@ -10933,7 +11132,9 @@ function buildCore(host, given, newSession, signals, ledger, ran, leadCore) {
   const markingSession = (job) => isLeadCall(job) && currentId ? currentId : undefined;
   const configuredRef = () => setting("KATA_REF");
   const autoStart = options.autoStart !== false;
-  const ownTeammate = () => state.sessionTeammate ?? setting("KATA_TEAMMATE") ?? "";
+  const implicitTeammate = () => state.sessionTeammate === undefined && !setting("KATA_TEAMMATE") ? state.leadTeammate : undefined;
+  const isDefaultName = (name) => !!options.hostTeammate && (name === options.hostTeammate || new RegExp(`^${options.hostTeammate}-.+-[0-9a-f]{6}$`).test(name));
+  const ownTeammate = () => state.sessionTeammate ?? (setting("KATA_TEAMMATE") || implicitTeammate()) ?? "";
   const agentKey = (ctx) => JSON.stringify([ctx?.agent?.kind, ctx?.agent?.id]);
   let currentCtx;
   const isLeadCall = (job) => main(job.ctx ?? currentCtx);
@@ -10949,7 +11150,7 @@ function buildCore(host, given, newSession, signals, ledger, ran, leadCore) {
     const pair = closeEnv(platform.env, args, namespace, options.noTranscript ? undefined : transcriptOf(run.ctx));
     return host.exec(file, args, pair ? { ...run, env: { ...pair, ...run.env } } : run);
   };
-  const kata = createKata({ path, exec, executable: options.executable, teammate: () => state.sessionTeammate, ctx: () => currentCtx, session: () => currentId, debug, abandoned: options.abandoned, minimum: options.minimumKata });
+  const kata = createKata({ path, exec, executable: options.executable, teammate: () => state.sessionTeammate ?? implicitTeammate(), ctx: () => currentCtx, session: () => currentId, debug, abandoned: options.abandoned, minimum: options.minimumKata });
   const late = {
     assignment: (ctx) => delegates.assignment(ctx),
     agentOf: (ctx) => delegates.agentOf(ctx),
@@ -10965,7 +11166,7 @@ function buildCore(host, given, newSession, signals, ledger, ran, leadCore) {
     now,
     setting,
     retryTakeover: wording.retryTakeover,
-    session: () => ({ id: currentId, down: state.scope === "down", parent: state.plan.parent, ownSessions: state.ownSessions, teammate: ownTeammate() }),
+    session: () => ({ id: currentId, down: state.scope === "down", parent: state.plan.parent, ownSessions: state.ownSessions, teammate: ownTeammate(), implicitTeammate: implicitTeammate() !== undefined, defaultName: isDefaultName }),
     isLead: isLeadCall,
     delegates: () => delegates,
     hinted: (ref) => noteHint(ref)
@@ -10990,7 +11191,7 @@ function buildCore(host, given, newSession, signals, ledger, ran, leadCore) {
     debug,
     tellLead: (key, line) => tellLead(key, line)
   });
-  const { knownRefs, workspaceProject, tomlProject, callFolder, shellInvocation, failedResult, mcpCalls, learn, refGuard, adviseCall, takeAdvice, actorOf } = learning;
+  const { knownRefs, workspaceProject, tomlProject, callFolder, shellInvocation, failedResult, replyOutcomes, mcpCalls, learn, refGuard, adviseCall, takeAdvice, actorOf } = learning;
   const actorOfJob = (job) => actorOf(job.ctx ?? currentCtx) ?? LEAD_ACTOR;
   const docsOnly = (job) => ran.docsOnly(actorOfJob(job));
   const isDelegate = (job) => !leadCore || actorOfJob(job) !== LEAD_ACTOR || !!state.assignedRef;
@@ -11056,6 +11257,7 @@ function buildCore(host, given, newSession, signals, ledger, ran, leadCore) {
     namespace,
     kata,
     owned,
+    work,
     held,
     clock: now,
     timer(fire, ms) {
@@ -11090,6 +11292,7 @@ function buildCore(host, given, newSession, signals, ledger, ran, leadCore) {
     sessionId: () => currentId,
     cwd: workingDir,
     teammate: ownTeammate,
+    teammateImplicit: () => implicitTeammate() !== undefined,
     ...options.workflow ? { workflow: options.workflow } : {},
     leadCore,
     isLead: (ctx) => main(ctx) && sessionIdOf(ctx) === currentId,
@@ -11169,6 +11372,7 @@ function buildCore(host, given, newSession, signals, ledger, ran, leadCore) {
     named: state.named,
     deletedParent: state.deletedParent,
     planned: mem.planned,
+    teammate: state.leadTeammate,
     settlement: settlement.snapshot(),
     delegates: records.filter((r) => !FINAL.has(r.state)),
     lead: mem.lead.saved(),
@@ -11493,6 +11697,13 @@ ${task.content}` : task.ref || task.content;
       return isUnusable(error) ? { kind: "down", error } : { kind: "other", error };
     }
   }
+  async function withInitName(job, cwd, refusal) {
+    const alias = refusal.alias;
+    if (refusal.project || typeof alias !== "string" || alias.startsWith("local://"))
+      return refusal;
+    const project = await kata.initName(job, cwd, alias.replace(/\/+$/, "").replace(/\.git$/, ""));
+    return project ? { ...refusal, project } : refusal;
+  }
   function probe(job, cwd) {
     if (state.scope !== "unknown" && state.scope !== "down")
       return Promise.resolve(true);
@@ -11507,7 +11718,7 @@ ${task.content}` : task.ref || task.content;
         return false;
       }
       state.scope = asked.kind === "unbound" ? "unbound" : "workspace";
-      state.refusal = asked.kind === "unbound" ? asked.refusal : undefined;
+      state.refusal = asked.kind === "unbound" ? await withInitName(job, cwd, asked.refusal) : undefined;
       return true;
     })().finally(() => {
       if (probing?.done === done)
@@ -11557,7 +11768,7 @@ ${task.content}` : task.ref || task.content;
     }
     restartPlan();
     try {
-      const phases = [...new Set(local.map((t) => t.phase))].map((phase) => ({ phase }));
+      const phases = [...new Set(local.map((t) => t.phase))].map((phase) => ({ phase, items: local.filter((t) => t.phase === phase).map((t) => t.content) }));
       await ensureParent(job, { list: phases }, ctx);
       if (state.plan.local) {
         restartPlan(withNamed(local), true);
@@ -11709,13 +11920,15 @@ ${task.content}` : task.ref || task.content;
       if (!assigned)
         return;
     }
-    const priorEnded = mem.endedParent;
+    const priorEnded = mem.endedParent, priorTeammate = state.leadTeammate;
     const short = configuredRef();
     const cwdProject = short && !isQualifiedRef(short) ? await tomlProject(ctx.cwd).catch(() => {
       return;
     }) : undefined;
     Object.assign(state, newState(path.resolve(ctx.cwd)));
     state.cwdProject = cwdProject;
+    if (priorTeammate !== undefined && currentId === sessionIdOf(ctx))
+      state.leadTeammate = priorTeammate;
     state.boundAgent = agentKey(ctx);
     state.sessionTeammate = assigned?.teammate;
     state.assignedRef = assigned?.ref;
@@ -11755,6 +11968,10 @@ ${task.content}` : task.ref || task.content;
     }
     const parentOwner = source ?? id;
     const saved = decodeSnapshot(snapshot);
+    if (main(ctx) && id && options.hostTeammate && !setting("KATA_TEAMMATE")) {
+      const prefix = options.sessionInbox?.();
+      state.leadTeammate = (isNew ? undefined : priorTeammate) ?? saved.teammate ?? (prefix && !setting("KATA_INBOX_USER") ? sessionName(prefix, platform.path, ctx.cwd, id) : options.hostTeammate);
+    }
     mem.planned ||= saved.planned;
     if (isNew && main(ctx))
       mem.lead.restore(saved.lead, { toldOnly: !!source });
@@ -11865,6 +12082,8 @@ ${task.content}` : task.ref || task.content;
             markPlanRead();
           } else {
             setParent({ parent: qualified, workspace, sessionId: owner, auto, label: savedChoice?.label });
+            if (auto && issue.status === "open" && issue.metadata?.[keys.ended] === id)
+              carriesEnd = id;
             if (isExplicitParent(choice))
               await dropExpiry(job, qualified, workspace, issue).catch(logFailure("Kata claim expiry not dropped"));
             await load(job, workspace);
@@ -12036,9 +12255,9 @@ ${task.content}` : task.ref || task.content;
     const list = error.info?.data?.candidates;
     return Array.isArray(list) ? list.filter((c) => !!c && typeof c.qualified_id === "string" && typeof c.title === "string") : [];
   };
-  async function keyedCreate(job, key, args, cwd, lookalikes = false) {
+  async function keyedCreate(job, key, args, cwd, lookalikes = false, bare = false) {
     let out, candidates;
-    const run = (force) => kata.run(job, ["create", "--idempotency-key", key, ...force ? ["--force-new"] : [], ...args], cwd);
+    const run = (force) => kata.run(job, ["create", "--idempotency-key", key, ...force ? ["--force-new"] : [], ...args], cwd, bare ? { bare } : undefined);
     try {
       try {
         out = JSON.parse(await run(!lookalikes));
@@ -12160,8 +12379,10 @@ ${task.content}` : task.ref || task.content;
   }
   async function mark(job, ref, task, from, to, change, cwd, decision) {
     const session = markingSession(job);
-    if (session && !task.ticket && WORKING.has(to))
+    if (session && !task.ticket && WORKING.has(to)) {
       decision = await work(job, ref, SESSION_KEY, session, cwd, decision);
+      task.marked = true;
+    }
     if (to === "blocked") {
       const reason = change.pr ? waitingOnReviewReason(change.pr, change.reason) : change.reason || blockedInPlanReason(wording.tool);
       if (change.pr)
@@ -12217,8 +12438,10 @@ ${task.content}` : task.ref || task.content;
     const from = task.status;
     if (from === to && to !== "blocked") {
       const session = markingSession(job);
-      if (to === "in_progress" && session && validated)
+      if (to === "in_progress" && session && validated) {
         task.revision = (await work(job, task.ref, SESSION_KEY, session, cwd, validated)).revision;
+        task.marked = true;
+      }
       return;
     }
     if (task.ticket) {
@@ -12717,6 +12940,7 @@ ${task.content}` : task.ref || task.content;
     configuredRef,
     currentId: () => currentId,
     sessionName: () => host.getSessionName?.(),
+    firstRequest: () => ledger.opening,
     issues,
     tellLead,
     wentDown,
@@ -12733,7 +12957,7 @@ ${task.content}` : task.ref || task.content;
     remove,
     load
   });
-  const { noteKey, note, unflag, inPlan, localTask, clearAttention, settleTicket, parentSources, createAutomaticParent, markAutomaticParent, ensureParent, planFolder, movePlan } = ownPlanOps;
+  const { noteKey, note, unflag, inPlan, localTask, clearAttention, settleTicket, parentSources, parentTitle, createAutomaticParent, markAutomaticParent, ensureParent, planFolder, movePlan } = ownPlanOps;
   const attendedRef = (ctx) => {
     const explicit = configuredRef();
     return explicit ? explicitParent(parentSources(ctx))?.parent ?? explicit : undefined;
@@ -12956,8 +13180,12 @@ ${task.content}` : task.ref || task.content;
     for (const { task, previous, first } of moves) {
       await commentTakeover(job, task.ref, previous, session, first.revision, "which started it", cwd);
       const current = await owned(job, task.ref, cwd, { mayClaim: "check", who });
+      let moved = current;
       if (heldBySession(current, state.ownSessions) === previous)
-        await work(job, task.ref, SESSION_KEY, session, cwd, current);
+        moved = await work(job, task.ref, SESSION_KEY, session, cwd, current);
+      const mine = ownTeammate(), theirs = teammateOf(moved);
+      if (mine && implicitTeammate() !== undefined && theirs && theirs !== mine && isDefaultName(theirs))
+        await work(job, task.ref, META.teammate, mine, cwd, moved);
       taken.add(task.ref);
     }
     return taken;
@@ -12965,7 +13193,8 @@ ${task.content}` : task.ref || task.content;
   function leaving(session = currentId) {
     if (!session || !state.plan.parent || state.plan.local)
       return;
-    const refs = state.plan.tasks.filter((t) => !t.ticket && !t.delegated && !t.holder && WORKING.has(t.status) && !settlement.hasTaskClose(t.ref)).map((t) => t.ref);
+    const rank = (t) => (t.marked ? 0 : 1) + (WORKING.has(t.status) ? 0 : 0.5);
+    const refs = state.plan.tasks.filter((t) => !t.ticket && !t.delegated && !t.holder && t.marked !== false && OPEN.has(t.status) && !settlement.hasTaskClose(t.ref)).sort((a, b) => rank(a) - rank(b)).map((t) => t.ref);
     return refs.length ? { session, workspace: state.plan.workspace, parent: state.plan.parent, refs } : undefined;
   }
   async function moveMarks(job, from, to) {
@@ -12982,17 +13211,36 @@ ${task.content}` : task.ref || task.content;
     }
   }
   const settleFork = (job, source, fork) => moveMarks(job, source, fork && source && (state.plan.parent === source.parent || state.aliases.has(source.parent)) ? fork : undefined);
+  let endedSession, carriesEnd, spoke = false;
+  async function reclaimEnded(job) {
+    spoke = false;
+    endedSession = undefined;
+    carriesEnd = undefined;
+    if (!state.plan.parent || !state.plan.auto || state.plan.local)
+      return;
+    try {
+      const decision = await owned(job, state.plan.parent, state.plan.workspace, { mayClaim: true, silent: true });
+      if (decision.metadata?.[keys.ended] !== undefined)
+        await markAutomaticParent(job, state.plan.parent, state.plan.workspace, decision);
+    } catch (error) {
+      debug(error);
+    }
+  }
   async function endLead(job, prepare) {
     await load(job, state.plan.workspace).catch(debug);
     await prepare?.();
     await sweep(job, true, true);
+    endedSession = carriesEnd = currentId;
     return leaving();
   }
   async function enterSession(job, ctx, begin = {}, opts = {}) {
     const id = sessionIdOf(ctx), explicit = configuredRef();
     const forkOf = forkSource(ctx);
     const switchedToFork = !!currentId && forkOf === currentId && state.bound;
-    const ending = currentId && id && currentId !== id && state.bound && !switchedToFork ? leaving() : undefined;
+    const switchedAway = !!currentId && !!id && currentId !== id && state.bound && !switchedToFork;
+    if (switchedAway && endedSession !== currentId && !state.plan.local)
+      await endLead(job).catch(debug);
+    const ending = switchedAway ? leaving() : undefined;
     let source;
     if (switchedToFork)
       source = leaving();
@@ -13173,7 +13421,7 @@ ${task.content}` : task.ref || task.content;
         call.tickets = [...resolved.values()];
         const creates = needsParent(items);
         if (creates && !state.plan.parent && !state.plan.local) {
-          await ensureParent(job, { list: [{ phase }], message: params.message }, ctx);
+          await ensureParent(job, { list: [{ phase }], items, message: params.message }, ctx);
           cwd = state.plan.workspace;
           children = await load(job, cwd);
         }
@@ -13561,6 +13809,15 @@ ${planText}` : planText;
     const { text, notice, failed, pending } = await todoCall(params, ctx, NO_JOB, { quiet: true, force: true, user: true });
     return { text: failed || pending ? notice : text, changed: !failed && !pending && sub !== "" };
   }
+  async function learnResult(ctx, event) {
+    const invocation = leadCore ? shellInvocation(ctx, event) : undefined;
+    if (invocation) {
+      const { uids, calls } = replyOutcomes(event, invocation.command, invocation.cwd);
+      if (uids.length || calls.length)
+        verdicts.settleOwnReplies(invocation.command, { uids, refused: calls.filter((call) => call.outcome === "refused").map((call) => call.reply) });
+    }
+    await learn(ctx, event);
+  }
   async function keepOwnClaim(job, target, workspace, claiming = true, plan = false) {
     try {
       if (plan) {
@@ -13900,9 +14157,9 @@ ${planText}` : planText;
     if (found)
       return { ref: found.parent };
     const where = await destination(job, workspace);
-    const created = await createAutomaticParent(job, lead.sessionId, NAMELESS_PLAN_TITLE, where, workspace, lead.teammate, undefined, true);
+    const created = await createAutomaticParent(job, lead.sessionId, parentTitle({ delegated: true }, lead.sessionId), where, workspace, undefined, true);
     if (!created.issue.owner)
-      await kata.run(job, ["claim", created.ref, "--if-unowned", "--teammate", lead.teammate], workspace);
+      await kata.run(job, ["claim", created.ref, "--if-unowned"], workspace, { bare: true });
     await markAutomaticParent(job, created.ref, workspace, (await kata.show(job, created.ref, workspace)).issue, false);
     return { ref: created.ref, label: lead.label ?? where.label };
   }
@@ -13977,6 +14234,7 @@ ${planText}` : planText;
     candidate,
     workspaceProject,
     teammate: ownTeammate,
+    teammateImplicit: () => implicitTeammate() !== undefined,
     configuredRef,
     refGuardOn,
     executable: options.executable,
@@ -14138,6 +14396,8 @@ ${planText}` : planText;
         return lead;
       },
       address: () => box.sessionAddress(),
+      teammate: () => ownTeammate(),
+      teammateImplicit: () => implicitTeammate() !== undefined,
       inboxReady: () => box.ready(),
       stopInbox: () => box.stop(),
       tree: (ctx) => {
@@ -14149,8 +14409,9 @@ ${planText}` : planText;
         ledger.forget(recipient);
       },
       ledger,
-      input() {
-        ledger.input();
+      input(text) {
+        spoke = true;
+        ledger.input(text);
       },
       async inboxDue(ctx, recipient = LEAD_RECIPIENT) {
         const marks = ledger.inbox(recipient);
@@ -14196,6 +14457,7 @@ ${planText}` : planText;
         }) : undefined;
         await bounded(Promise.all([
           main(ctx) && currentId !== sessionIdOf(ctx) ? serial((job) => enter(job, ctx)) : undefined,
+          main(ctx) && spoke && carriesEnd !== undefined && carriesEnd === currentId ? serial((job) => reclaimEnded(job)) : undefined,
           turnReads?.done,
           read
         ]), main(ctx) ? LIMITS.boundMs : LIMITS.delegatePromptMs);
@@ -14245,7 +14507,7 @@ ${planText}` : planText;
       async result(ctx, event) {
         see(ctx);
         await observeToolResult(event, ctx);
-        await learn(ctx, event);
+        await learnResult(ctx, event);
         return lead();
       },
       async idle(ms) {
@@ -14253,7 +14515,7 @@ ${planText}` : planText;
           return;
         }), labels.idle(), verdicts.idle(), box.idle(), Promise.all(sweeping)]), ms);
       },
-      learn,
+      learn: learnResult,
       unboundClaim(ctx) {
         if (!main(ctx) || sessionIdOf(ctx) !== currentId || state.plan.local)
           return;
@@ -14373,7 +14635,15 @@ ${planText}` : planText;
         }
         return;
       },
-      refGuard,
+      refGuard: async (ctx, call, also) => {
+        const refused = await refGuard(ctx, call, also);
+        if (refused === undefined && leadCore && main(ctx) && "shell" in call && typeof call.shell.command === "string") {
+          for (const found of shell.call(call.shell.command, call.shell.cwd ?? ctx.cwd ?? platform.cwd()).calls)
+            if (found.reply)
+              verdicts.ownReply(found.reply, call.shell.command);
+        }
+        return refused;
+      },
       refs: (ctx) => ({ refs: [...knownRefs(ctx)], projects: [...touched.learnedProjects] })
     },
     todo: {
@@ -15454,7 +15724,7 @@ ${JSON.stringify(changed)}`);
     sent.mark();
     return { context: sent.text };
   }
-  async function prompt(root, data, extra, deadline, child) {
+  async function prompt(root, data, extra, deadline, child, request) {
     const first = !child && !root.started.has(root.id), late = !child && !first && root.fresh === undefined;
     if (first || late)
       root.fresh = data.is_first_turn === true;
@@ -15468,7 +15738,7 @@ ${JSON.stringify(changed)}`);
       return given(ledger.unsent(child, [{ name: "assignment", text: sections.assignment }, { name: "inbox", text: sections.inbox }], PROMPT_BUDGET), deadline);
     }
     release(root);
-    core.session.input();
+    core.session.input(request);
     const { sections } = await core.session.beforePrompt(ctx, { contract: !root.hooks.contract || root.saved.compacted, inbox: true });
     await core.session.startupNotice(ctx, {}).catch(debug);
     const view = await core.todo.view(ctx);
@@ -15746,7 +16016,7 @@ ${JSON.stringify(changed)}`);
           const root = rootOf(route.root, extra), deadline = deadlineOf(extra);
           if (!route.child)
             root.cwd = extra.cwd;
-          return queued(root, () => prompt(root, data, extra, deadline, route.child), !route.child);
+          return queued(root, () => prompt(root, data, extra, deadline, route.child, typeof data.user_message === "string" ? data.user_message : undefined), !route.child);
         }
         case "transform_tool_result":
           return toolResult(data, extra);

@@ -487,7 +487,7 @@ export function render(plan: Plan, wording: ToolWording, delegation: (task: Task
 	if (active && active.tasks.filter(open).every(isDelegated)) lines.push(`Active phase "${active.name}": a delegate holds every open item.`);
 	for (const phase of phases) {
 		lines.push(perPhase ? `${phase.name} (${count(phase.tasks)}):` : `${phase.name}:`);
-		for (const t of phase.tasks) lines.push(`  ${t.waiting ? MARK.completed : MARK[t.status]} ${listedName(t)}${t.waiting && t.prUrl ? ` — waiting on merge of ${t.prUrl}` : ""}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — started by session ${t.holder}` : ""}${delegation(t) || handedBackMark(t)}`);
+		for (const t of phase.tasks) lines.push(`  ${t.waiting ? MARK.completed : MARK[t.status]} ${listedName(t)}${t.waiting && t.prUrl ? ` — waiting on merge of ${t.prUrl}` : ""}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — held by session ${t.holder}` : ""}${delegation(t) || handedBackMark(t)}`);
 	}
 	return lines.join("\n");
 }
@@ -623,6 +623,12 @@ export const goLocalNotice = (outage: string | undefined, tool: string) => `Kata
 export const adoptedParentClose = (parent: string) => `This session adopted ${parent} as its plan parent.`;
 export const takeoverComment = (to: string, from: string, kind: string) => `Taken over by session ${to} from session ${from}, ${kind}.`;
 export const movedPlanClose = (by: string) => `This session moved its plan to ${by}, in project ${projectOf(by)}; this parent held no completed work.`;
+// The close message of an automatic parent whose session ended before any task was planned (Kata wants a wontfix message of 60 characters or more).
+export const endedEmptyParent = (namespace: string, sessionId: string) => `${namespace.toUpperCase()} session ${sessionId}: session ended before it planned any task, so this parent held no work and is closed as wontfix.`;
+// `work.attention_msg` of an automatic parent the session ended on with open tasks.
+export const endedParentAttention = "session ended with tasks still open";
+export const endedParentComment = (namespace: string, sessionId: string, open: { ref: string; title: string }[]) =>
+	`${namespace.toUpperCase()}: session ${sessionId} ended with ${open.length} task${open.length === 1 ? "" : "s"} still open, so this automatic parent is labelled needs-review and flagged for a person to decide what happens to ${open.length === 1 ? "it" : "them"}:\n${open.map(t => `- ${t.ref} ${t.title}`).join("\n")}`;
 export const planParentBody = (namespace: string, sessionId: string) => `Todo plan from ${namespace} session ${sessionId}.`;
 // A refused done: what Kata needs to close `ref`, where the evidence goes and how to hold the task instead.
 // `noTest`: the work touched only docs or data (see `exercisedByNoTest`), so the evidence that fits it is named before a test. `leave`: a delegate is told to leave an unfinished issue open.

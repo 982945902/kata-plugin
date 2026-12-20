@@ -113,7 +113,7 @@ test("a resumed lead says nothing, a subagent that starts after the resume is re
 
 // A host says at each session start whether it continues an earlier session; the core does not guess from the saved entries (a host may keep none of the conversation).
 const noteAfterStart = async (start: { resumed?: boolean } | undefined, early = false) => {
-  const a = lead(undefined, undefined, undefined, undefined, {});
+  const a = lead(undefined, undefined, undefined, undefined, undefined, {});
   if (early) await a.view();
   await a.core.session.start(a.ctx, start);
   await a.plan(["Task A"]);
@@ -131,7 +131,7 @@ test("a start that says it is a resume, or says nothing, stays silent about a te
 test("a session a mirrored list entered before its start event is completed by a start that says it is fresh, once the lead has run nothing", async () => {
   expect(await noteAfterStart({ resumed: false }, true)).toContain("cites test:bun test");
   expect(await noteAfterStart({ resumed: true }, true)).not.toContain("cites test:");
-  const a = lead(undefined, undefined, undefined, undefined, {});
+  const a = lead(undefined, undefined, undefined, undefined, undefined, {});
   await a.plan(["Task A"]);
   await ran(a, "ls");
   await a.core.session.start(a.ctx, { resumed: false });
@@ -140,7 +140,7 @@ test("a session a mirrored list entered before its start event is completed by a
 });
 
 test("a start that follows one that said nothing corrects it when it says fresh", async () => {
-  const a = lead(undefined, undefined, undefined, undefined, {});
+  const a = lead(undefined, undefined, undefined, undefined, undefined, {});
   await a.core.session.start(a.ctx);
   await a.core.session.start(a.ctx, { resumed: false });
   await a.plan(["Task A"]);
@@ -150,7 +150,7 @@ test("a start that follows one that said nothing corrects it when it says fresh"
 });
 
 test("a delegate that outlives the lead's new session is recorded incomplete: what it ran before the switch is not forgotten", async () => {
-  const a = lead(undefined, undefined, undefined, undefined, { resumed: false });
+  const a = lead(undefined, undefined, undefined, undefined, undefined, { resumed: false });
   await a.plan(["Build the zeta widget"]);
   await a.delegates.apply(a.started("zeta", "Build the zeta widget"));
   const sub = { cwd: a.ctx.cwd, agent: { kind: "sub", id: "zeta" }, sessionManager: { getSessionId: () => "zeta" } } as Ctx;
@@ -163,7 +163,7 @@ test("a delegate that outlives the lead's new session is recorded incomplete: wh
 });
 
 test("session.fresh completes a session left unknown without a new start, and only that session", async () => {
-  const a = lead(undefined, undefined, undefined, undefined, {});
+  const a = lead(undefined, undefined, undefined, undefined, undefined, {});
   await a.view();
   await a.core.session.fresh({ ...a.ctx, sessionManager: { ...a.ctx.sessionManager, getSessionId: () => "other" } });
   await a.core.session.fresh(a.ctx);

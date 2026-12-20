@@ -16,10 +16,10 @@ const handleOf = (ref: string, comment: { handle: string }) => `${ref.split("#")
 // The comment as Kata's `show` carries it: `kata comment` answers without the handle Kata gave it.
 const withHandle = async (ref: string, comment: { uid: string }) => ({ ...comment, handle: (await show(ref)).comments.find((c: any) => c.uid === comment.uid).handle as string });
 // A reply of `teammate` to `target` on a new issue of its own, closed unless `keepOpen`; its comment.
-async function answer(kind: "refute" | "confirm" | "supersede" | "reply", target: string, teammate: string, o: { keepOpen?: boolean; author?: string; body?: string } = {}) {
+async function answer(kind: "refute" | "confirm" | "supersede" | "reply", target: string, teammate: string, o: { keepOpen?: boolean; author?: string; body?: string; force?: boolean } = {}) {
 	const verifier = qref({ short_id: await issue(`Verify ${kind} ${Math.random()}`) });
 	const flag = kind === "reply" ? "--reply" : `--${kind}`;
-	const written = await kata(["comment", verifier, flag, target, "-m", o.body ?? "x".repeat(60), ...(teammate ? ["--teammate", teammate] : []), "--json"], undefined, o.author ? { KATA_AUTHOR: o.author } : undefined);
+	const written = await kata(["comment", verifier, flag, target, "-m", o.body ?? "x".repeat(60), ...(teammate ? ["--teammate", teammate] : []), ...(o.force ? ["--force"] : []), "--json"], undefined, o.author ? { KATA_AUTHOR: o.author } : undefined);
 	if (!o.keepOpen) await kata(["close", verifier, "--done", "--message", MESSAGE, "--evidence", EVIDENCE[0], "--json"]);
 	return { verifier, reply: await withHandle(verifier, written.comment), event: written.event.id as number };
 }
@@ -332,4 +332,82 @@ test("a lead resumed past the head of a daemon restored from an older database t
 	expect(event).toBeLessThanOrEqual(restored + 50);
 	fault.skew = LIMITS.inboxPollMs * 2;
 	expect(text(await step(b, "Lead step"))).toContain("refuted builder-ten's comment");
+});
+
+test("the lead's own shell reply to a delegate's comment, which carries no teammate, is not a verdict, while a user's own reply to another comment is", async () => {
+	const { a, ref, handle } = await started("builder-own", "Build the own widget");
+	await text(await step(a, "Lead step"));
+	const reply = `kata comment ${ref} --reply ${handle} -m ${"y".repeat(60)}`;
+	await a.core.tools.refGuard(a.ctx, { shell: { command: reply, cwd } });
+	await answer("reply", handle, "");
+	fault.skew = LIMITS.inboxPollMs * 2;
+	expect(text(await step(a, "Lead step"))).not.toContain("replied to");
+	const other = await withHandle(ref, (await kata(["comment", ref, "-m", "another finding", "--teammate", "mate-builder-own", "--json"])).comment);
+	await answer("reply", handleOf(ref, other), "");
+	fault.skew = LIMITS.inboxPollMs * 4;
+	expect(text(await step(a, "Lead step"))).toContain("replied to builder-own's comment");
+});
+
+test("the lead's own shell reply is remembered before the command runs: a follower poll that reads it before the result arrives, or a result that fails, does not make it a verdict", async () => {
+	const { a, ref, handle } = await started("builder-race", "Build the race widget");
+	await text(await step(a, "Lead step"));
+	const command = `kata comment ${ref} --reply ${handle} -m ${"z".repeat(60)}`;
+	await a.core.tools.refGuard(a.ctx, { shell: { command, cwd } });
+	await answer("reply", handle, "");
+	fault.skew = LIMITS.inboxPollMs * 2;
+	expect(text(await step(a, "Lead step"))).not.toContain("replied to");
+});
+
+const pause = () => new Promise(resolve => setTimeout(resolve, 5));
+
+// One lead shell reply to a delegate's comment, recorded before it runs; `result` settles it; Kata's own reply to that comment is then written and the lead reads its next step.
+async function ownReplyThen(name: string, title: string, suffix: string, result: (a: Awaited<ReturnType<typeof started>>["a"], command: string) => Promise<unknown>) {
+	fault.skew = 0;
+	const { a, ref, handle } = await started(name, title);
+	await text(await step(a, "Lead step"));
+	const command = `kata comment ${ref} --reply ${handle} -m ${"v".repeat(60)}${suffix}`;
+	await a.core.tools.refGuard(a.ctx, { shell: { command, cwd } });
+	await result(a, command);
+	await answer("reply", handle, "", { force: true });
+	fault.skew = LIMITS.inboxPollMs * 4;
+	return text(await step(a, "Lead step"));
+}
+const REFUSED_JSON = JSON.stringify({ error: { kind: "conflict", message: "refused", exit_code: 5 } });
+
+test("a lone shell reply Kata refused (exit 4 or 5, or its error in the output) is dropped, so a later reply to that comment is a verdict, through the result entry and the learn entry", async () => {
+	const shellOf = (command: string) => ({ shell: { command, cwd } });
+	const seen = [
+		await ownReplyThen("builder-denied", "Build the denied widget", "", (a, command) => a.core.tools.result(a.ctx, { ...shellOf(command), isError: true, details: { exitCode: 5 } })),
+		await ownReplyThen("builder-denied-json", "Build the denied json widget", " --json", (a, command) => a.core.tools.result(a.ctx, { ...shellOf(command), isError: true, content: [{ type: "text", text: REFUSED_JSON }], details: undefined })),
+		await ownReplyThen("builder-denied-learn", "Build the denied learn widget", "", (a, command) => a.core.tools.learn(a.ctx, { ...shellOf(command), isError: true, details: { exitCode: 4 } })),
+	];
+	for (const line of seen) expect(line).toContain("replied to");
+});
+
+test("a shell reply whose refusal is not provable stays hidden: no exit code, a signal, or the exit of another command in its chain", async () => {
+	const shellOf = (command: string) => ({ shell: { command, cwd } });
+	const seen = [
+		await ownReplyThen("builder-kept-pi", "Build the kept pi widget", " && false", (a, command) => a.core.tools.result(a.ctx, { ...shellOf(command), isError: true, details: undefined })),
+		await ownReplyThen("builder-kept-chain", "Build the kept chain widget", "; kata close nope --done", (a, command) => a.core.tools.result(a.ctx, { ...shellOf(command), isError: true, details: { exitCode: 5 } })),
+		await ownReplyThen("builder-kept-signal", "Build the kept signal widget", "", (a, command) => a.core.tools.learn(a.ctx, { ...shellOf(command), isError: true, details: { exitCode: null } })),
+		await ownReplyThen("builder-kept-exit", "Build the kept exit widget", " && false", (a, command) => a.core.tools.result(a.ctx, { ...shellOf(command), isError: true, details: { exitCode: 1 } })),
+	];
+	for (const line of seen) expect(line).not.toContain("replied to");
+});
+
+test("two of the lead's own replies to one comment are both hidden, and a user's earlier reply to it is delivered without using up either", async () => {
+	const { a, ref, handle } = await started("builder-twice", "Build the twice widget");
+	await text(await step(a, "Lead step"));
+	await answer("reply", handle, "", { body: "typed by hand" });
+	fault.skew = LIMITS.inboxPollMs * 2;
+	expect(text(await step(a, "Lead step"))).toContain("typed by hand");
+	await pause();
+	fault.skew = 0;
+	for (const n of ["p", "q"]) {
+		const command = `kata comment ${ref} --reply ${handle} -m ${n.repeat(60)}`;
+		await a.core.tools.refGuard(a.ctx, { shell: { command, cwd } });
+		await answer("reply", handle, "", { force: true });
+	}
+	fault.skew = LIMITS.inboxPollMs * 4;
+	expect(text(await step(a, "Lead step"))).not.toContain("replied to");
 });

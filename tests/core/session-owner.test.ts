@@ -12,7 +12,7 @@ import { toolResultOf } from "../../core/pi-host";
 
 // Who holds a plan task when several lead sessions of one actor share a plan parent: a started task is its session's, another session's call on it is refused, and only a takeover moves it.
 // A graceful end, a switch and a fork's end release or hand on the tasks; a crash releases nothing.
-const { lead, show, kata, run, cwd, env, fault, childRef, closesOf, resume, PROJECT, ticketRef, latestSnapshot } = delegatesFixture();
+const { lead, show, kata, run, cwd, fault, childRef, closesOf, resume, PROJECT, ticketRef, latestSnapshot } = delegatesFixture();
 const SESSION = "todo.session";
 const PARENT_SESSION = sessionParentKeys("omp").session;
 
@@ -115,8 +115,10 @@ test("init that leaves out a task another lead started is refused naming the hol
 
 test("a bare done never picks this lead's task while another lead's task is in progress, and the view says who started the other", async () => {
   const { a, b, parent, ref } = await twoLeads("First task", "Second task");
-  expect((await ok(b, "view")).text).toContain(`(${ref}) — started by session ${a.id}`);
+  expect((await ok(b, "view")).text).toContain(`(${ref}) — held by session ${a.id}`);
   const second = await childRef(parent, "Second task");
+  // The second task is no live claim of the other lead's: its mark is gone, as a graceful end leaves it.
+  await run(["meta", "unset", second, SESSION], cwd);
   await ok(b, "start", { task: "Second task" });
   const refused = await call(b, "done", { message: MESSAGE, evidence: EVIDENCE });
   expect(refused.failed).toBeTruthy();
@@ -168,19 +170,6 @@ test("a resumed fork keeps its lineage from the snapshot, with no fork header", 
   await again.core.session.start(again.ctx);
   await ok(again, "done", { task: "Lineage task", message: MESSAGE, evidence: EVIDENCE });
   expect((await show(await childRef(parent, "Lineage task"))).issue.status).toBe("closed");
-});
-
-test("pending tasks and tasks without the marker keep the actor and teammate rule: they are no other session's", async () => {
-  const a = lead();
-  const parent = await a.plan(["Unmarked", "Pending marked"]);
-  const [unmarked, pending] = [await childRef(parent, "Unmarked"), await childRef(parent, "Pending marked")];
-  await run(["meta", "unset", unmarked, SESSION], cwd);
-  await kata(["meta", "set", pending, SESSION, "someone-else", "--json"]);
-  const b = lead();
-  await ok(b, "init", { ref: parent, items: ["Unmarked", "Pending marked"] });
-  await ok(b, "done", { task: "Unmarked", message: MESSAGE, evidence: EVIDENCE });
-  await ok(b, "start", { task: "Pending marked" });
-  expect((await meta(pending))[SESSION]).toBe(b.id);
 });
 
 test("items a lead creates, and the task it starts, carry its session", async () => {
@@ -244,6 +233,7 @@ test("a switch to another session releases the tasks the previous one started", 
   const ref = await childRef(parent, "Switched task");
   expect((await meta(ref))[SESSION]).toBe(a.id);
   await a.core.session.start(sessionCtx(a, "other-session"));
+  await a.core.tools.idle(5000);
   expect((await meta(ref))[SESSION]).toBeUndefined();
 });
 
@@ -267,6 +257,7 @@ test("a switch to a fork whose history predates the plan, or to a session whose 
     const ref = await childRef(parent, "Early fork task");
     expect((await meta(ref))[SESSION]).toBe(a.id);
     await a.core.session.start(sessionCtx(a, "early", { ...header, ...("parentSession" in header ? { parentSession: a.id } : {}) }, [...branch]));
+    await a.core.tools.idle(5000);
     expect((await meta(ref))[SESSION]).toBeUndefined();
   }
 });
@@ -396,23 +387,6 @@ test("the one hinted command, read through the shell hook as one result, leaves 
   await a.core.tools.result(a.ctx, { shell: { command: `kata claim ${half.ref} --force` }, details: { exitCode: 0 } });
   await a.core.tools.idle?.(5000);
   expect((await call(a, "start", { task: half.task })).failed).toBeTruthy();
-});
-
-test("a ticket item whose ticket another name owns tells a lead without a teammate to claim it, and following that starts the item", async () => {
-  const saved = process.env.KATA_TEAMMATE;
-  delete process.env.KATA_TEAMMATE; delete env.KATA_TEAMMATE;
-  try {
-    const a = lead();
-    await a.plan(["Own step"]);
-    const { ref, task } = await pageAssigned(a, "Assigned to a lead without a teammate");
-    const refused = await call(a, "start", { task });
-    expect(refused.failed).toBeTruthy();
-    if (!needsClaim) return expect(refused.text).not.toContain("kata claim");
-    expect(refused.text).toContain(`run \`kata claim ${ref}\` first.`);
-    expect(refused.text).not.toContain("kata meta set");
-    await kata(["claim", ref, "--force", "--json"]);
-    await ok(a, "start", { task });
-  } finally { process.env.KATA_TEAMMATE = saved; env.KATA_TEAMMATE = saved; }
 });
 
 test("the claim hint also covers a ticket carrying this session's teammate under another owner; another teammate's ticket and an older Kata get none", async () => {
@@ -789,4 +763,14 @@ test("a saved hinted claim whose keep always fails is dropped after a few tries"
   expect(latestSnapshot(b.entries)?.unqualified).toBeUndefined();
   await b.core.tools.keptClaim(b.ctx);
   expect((await show(ref)).issue.assignment_expires_on).toBeTruthy();
+});
+
+test("the end-of-session marks' read of an automatic parent page-assigned to another owner records no hint the lead never sees", async () => {
+  if (!needsClaim) return;
+  const a = lead(); const parent = await a.plan(["Open alpha", "Open beta"]);
+  await a.core.session.shutdown(a.ctx);
+  await kata(["claim", parent, "--as", "someone-else", "--force", "--json"]);
+  a.core.session.input("carry on");
+  await a.core.session.beforePrompt(a.ctx, {});
+  expect(latestSnapshot(a.entries)?.hinted ?? []).toEqual([]);
 });

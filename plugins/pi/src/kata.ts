@@ -227,7 +227,8 @@ export default async function piKata(pi: ExtensionAPI, runtime: { execKata: type
 			ref: child ? own?.ref : lead.parent || explicit,
 			workspace: child ? own?.binding?.workspace || child.workspace : lead.workspace || path.resolve(ctx.cwd),
 			label: child ? own?.binding?.label || child.label : lead.label,
-			teammate: instanceEnv.get("KATA_TEAMMATE") || "",
+			teammate: instanceEnv.get("KATA_TEAMMATE") || core.session.teammate(),
+			...(core.session.teammateImplicit() ? { implicit: true } : {}),
 			inbox: isSessionAddress(instanceEnv.get("KATA_INBOX_USER") || "") ? instanceEnv.get("KATA_INBOX_USER") : core.session.address(),
 			...(ctx.model ? { provider: ctx.model.provider, model: ctx.model.id, thinking: pi.getThinkingLevel?.() } : {}) };
 	}
@@ -329,7 +330,7 @@ export default async function piKata(pi: ExtensionAPI, runtime: { execKata: type
 		},
 	});
 	pi.on("input", async (event) => {
-		if (event.source === "interactive" && !event.text.trim().startsWith("/")) core.session.input();
+		if (event.source === "interactive" && !event.text.trim().startsWith("/")) core.session.input(event.text);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {

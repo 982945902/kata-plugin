@@ -205,6 +205,8 @@ export interface HostFacts {
 	perHook?: true;
 	// The prefix of the session inbox address the host derives (`<actor>/<prefix>-<folder>-<session>`); absent: none is derived.
 	inboxPrefix?: string;
+	// The main session writes as a teammate of its own when `KATA_TEAMMATE` is unset: its derived address's name, else the prefix (see `bind` in core/kata-core.ts).
+	defaultTeammate?: true;
 	// The harness Kata's `agent-hook attention-native` is told. Kata has no target for omp or dsh and refuses a name it does not know; with `--session` given the name only selects the payload parsing and feeds the owner hash, so pi's, the closest, stands in.
 	attentionHarness?: string;
 	// Kata has no transcript reader for this host: a close the plugin runs, and one a delegate's command makes, records no session (the recording is switched off).
@@ -217,9 +219,9 @@ export interface HostFacts {
 }
 export const HOST_FACTS = {
 	claude: { inboxPrefix: "cc", archive: { delegate: "agent-", lead: "" }, agentHook: { attention: "workspace-entries" } },
-	omp: { inboxPrefix: "omp", attentionHarness: "pi", archive: { delegate: "omp:", lead: "omp:" } },
+	omp: { inboxPrefix: "omp", defaultTeammate: true, attentionHarness: "pi", archive: { delegate: "omp:", lead: "omp:" } },
 	opencode: { archive: { delegate: "opencode:", lead: "opencode:" } },
-	pi: { inboxPrefix: "pi", archive: { delegate: "pi:", lead: "pi:" } },
+	pi: { inboxPrefix: "pi", defaultTeammate: true, archive: { delegate: "pi:", lead: "pi:" } },
 	dsh: { inboxPrefix: "dsh", attentionHarness: "pi", noTranscript: true },
 	codex: { perHook: true, inboxPrefix: "codex", agentHook: { attention: "status-rows", directions: ["start", "end"] } },
 	antigravity: { perHook: true, agentHook: { attention: "status-rows", directions: ["start"] } },
