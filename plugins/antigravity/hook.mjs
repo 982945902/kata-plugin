@@ -229,6 +229,7 @@ var SETTINGS = [
     pi: { vars: ["KATA_PI_LIVE_INBOX"] },
     dsh: { option: "liveInbox", vars: ["KATA_DSH_LIVE_INBOX"] }
   } },
+  { name: "delegateEffort", kind: "text", scope: "host", default: "off", hosts: { omp: { option: "delegateEffort", vars: ["KATA_OMP_DELEGATE_EFFORT"], order: "variable", reason: STORED_ONLY } } },
   { name: "sessionInbox", kind: "switch", scope: "host", default: true, hosts: {
     claude: { option: "sessionInbox", vars: ["KATA_CLAUDE_SESSION_INBOX"], order: "either-off", reason: EITHER_OFF },
     omp: { option: "sessionInbox", vars: ["KATA_OMP_SESSION_INBOX"], order: "variable", reason: STORED_ONLY },
@@ -551,6 +552,7 @@ var HANDLE = /(?<![\w/.:#@-])(?:[\w.-]+#)?(?:c|(?!(?:test|docbank|sha256|head|at
 var namesHandle = (text) => !!text && HANDLE.test(text);
 var HANDLE_REPLY = "Your task names a comment. Answer it with a typed reply on your own issue (comment <your ref> --confirm|--refute <handle> --body-stdin, with at least 40 characters of evidence; --supersede <handle> replaces it) instead of a plain comment. A bare c:<suffix> reads only on its own issue: qualify it with that issue as <issue>:<suffix>.";
 var assignmentText = (ref, teammate) => `Your Kata issue is ${ref}; your teammate is ${teammate}.`;
+var untrackedMarker = (text) => /^[ \t]*Kata: untracked[ \t]*\r?$/m.test(text);
 function taskMarker(text) {
   return /^[ \t]*Kata task:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$/m.exec(text)?.[1];
 }
@@ -932,7 +934,8 @@ var NATIVE_WORDING = {
     drop: "todo drop and rm close the task's issue as wontfix; a ticket item only gets a comment.",
     sessionTitle: "With no parent named, the plugin makes one titled after the session's name (`Todo plan: <phases>` when it has none): make one by hand only when the work needs a body or must sit under an existing issue.",
     parent: `before the first init, run \`kata claim <ref>\` (${CLAIM_SHAPE}) or ask the user to run \`/todo ref <ref>\` for`,
-    delegate: () => RULES.delegate({ list: "list", where: "the subagent's task text", title: "title", agent: "subagent" })
+    delegate: () => RULES.delegate({ list: "list", where: "the subagent's task text", title: "title", agent: "subagent" }),
+    clearDelegated: "Once a delegate has closed its issue, run todo done on its task to clear it from omp's list; the plan shows it done."
   }, lead)
 };
 var RULES = {
@@ -1106,6 +1109,7 @@ function listRules(w, lead) {
     `- ${RULES.contract(`a ${w.item}`, "The plugin creates and claims the issues of your list", "`kata create` or `kata claim`", false)}${lead ? ` New work goes in the ${w.list} first. Create and claim by hand only a ticket${w.parent ? " or the issue the plan serves (Plan parent, below)" : ""}.${w.sessionTitle ? ` ${w.sessionTitle}` : ""}` : ""}`,
     ...lead && w.parent ? [`- Plan parent: ${RULES.parent(w.parent)}`] : [],
     ...delegate ? [`- ${delegate}`] : [],
+    ...lead && w.clearDelegated ? [`- ${w.clearDelegated}`] : [],
     `- There is no blocked status. To record a wait, run \`kata comment <ref> --body-stdin <<'EOF'\`, then what you wait for, then a line holding only \`EOF\`; leave the ${w.item} as it is.`,
     RULES.refusal
   ].join(`
@@ -1145,17 +1149,26 @@ function phasesOf(tasks, order = []) {
   return phases;
 }
 var handedBackMark = (t) => t.handedBack && t.status === "pending" ? ` — handed back by ${t.handedBack}: review its report` : "";
-function render(plan, wording, delegation, order = []) {
+function render(plan, wording, delegation, isDelegated, order = []) {
   if (plan.error)
     return `Kata state unavailable${plan.parent ? ` for ${plan.parent}` : ""}: ${plan.error}. ${wording.refresh}`;
   if (!plan.parent && !plan.local && plan.tasks.length === 0)
     return `No todo plan. ${wording.plan}`;
   if (plan.tasks.length === 0)
     return `Kata parent ${plan.parent}: no tasks.${plan.auto && wording.bind ? ` To plan under another issue, use ${wording.bind("<issue>")}.` : ""}`;
-  const done = plan.tasks.filter((t) => t.status === "completed" || t.waiting).length;
-  const lines = [`${plan.local ? "Session-local plan (Kata is unreachable; it replays into Kata when Kata returns)" : plan.parent ? `Kata parent ${plan.parent}` : "Kata tickets (no parent issue)"}: ${done}/${plan.tasks.length} done`];
-  for (const phase of phasesOf(plan.tasks, order)) {
-    lines.push(`${phase.name}:`);
+  const count = (tasks) => {
+    const delegated = tasks.filter(isDelegated).length;
+    return `${tasks.filter((t) => t.status === "completed" || t.waiting).length}/${tasks.length} done${delegated ? `, ${delegated} delegated` : ""}`;
+  };
+  const lines = [`${plan.local ? "Session-local plan (Kata is unreachable; it replays into Kata when Kata returns)" : plan.parent ? `Kata parent ${plan.parent}` : "Kata tickets (no parent issue)"}: ${count(plan.tasks)}`];
+  const phases = phasesOf(plan.tasks, order);
+  const perPhase = phases.length > 1 && plan.tasks.some(isDelegated);
+  const open = (t) => (t.status === "pending" || t.status === "in_progress" || t.status === "blocked") && !t.waiting;
+  const active = phases.find((p) => p.tasks.some(open));
+  if (active && active.tasks.filter(open).every(isDelegated))
+    lines.push(`Active phase "${active.name}": a delegate holds every open item.`);
+  for (const phase of phases) {
+    lines.push(perPhase ? `${phase.name} (${count(phase.tasks)}):` : `${phase.name}:`);
     for (const t of phase.tasks)
       lines.push(`  ${t.waiting ? MARK.completed : MARK[t.status]} ${listedName(t)}${t.waiting && t.prUrl ? ` — waiting on merge of ${t.prUrl}` : ""}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — started by session ${t.holder}` : ""}${delegation(t) || handedBackMark(t)}`);
   }
@@ -1163,10 +1176,10 @@ function render(plan, wording, delegation, order = []) {
 `);
 }
 var delegatedMark = (name) => name ? ` — delegated to ${name}` : " — delegated";
-var todoSectionText = (plan, wording, delegation) => plan.parent || plan.tasks.some((t) => t.ticket) ? `The ${wording.tool} tool is backed by Kata. Current plan:
-${render(plan, wording, delegation)}` : "";
-var nativePlanText = (plan, wording, delegation, order = []) => plan.parent || plan.local || plan.tasks.some((t) => t.ticket) ? `Current plan (refs in parentheses):
-${render(plan, wording, delegation, order)}` : "";
+var todoSectionText = (plan, wording, delegation, isDelegated) => plan.parent || plan.tasks.some((t) => t.ticket) ? `The ${wording.tool} tool is backed by Kata. Current plan:
+${render(plan, wording, delegation, isDelegated)}` : "";
+var nativePlanText = (plan, wording, delegation, isDelegated, order = []) => plan.parent || plan.local || plan.tasks.some((t) => t.ticket) ? `Current plan (refs in parentheses):
+${render(plan, wording, delegation, isDelegated, order)}` : "";
 function reminderText(parent, count, open, plain, advice = TODO_ADVICE) {
   const head = `Open Kata ${advice.tasks}${parent ? ` under ${parent}` : ""} (reminder ${count}/${LIMITS.maxReminders}):`;
   const list = open.map((t) => `- ${listedName(t)} — ${t.status}${handedBackMark(t)}${t.prUrl && !t.ticket && advice.prUrlSaved ? ` (${t.prUrl}: ${advice.prUrlSaved})` : ""}`);
@@ -5919,6 +5932,15 @@ class Refusal extends Error {
 }
 var ALREADY = (what, ref, wording) => `${what} ${ref} is already delegated. Wait for the agent that holds it, ${wording.ownItem ? `name another open item, or ${wording.ownItem}` : "or name another open item"}.`;
 var THE_TASK = "The task";
+function pickMarkerItem(title, tasks, held) {
+  const wanted = title.trim().toLowerCase();
+  const same = (t) => !t.ticket && itemTitle(t).trim().toLowerCase() === wanted;
+  const open = tasks.find((t) => OPEN.has(t.status) && same(t));
+  if (open)
+    return open.status === "blocked" ? { kind: "blocked", task: open } : open.delegated || open.holder || held.has(open.ref) ? { kind: "held", task: open } : { kind: "bind", task: open };
+  const closed = tasks.find((t) => !OPEN.has(t.status) && same(t));
+  return closed ? { kind: closed.waiting ? "waiting" : "closed", task: closed } : { kind: "bind" };
+}
 function resolveSpawn(text, plan, taken, projects, spawn, wording, ignore = new Set, shares) {
   let { tasks: named, tickets: others } = namedTargets(plan.tasks, text, projects, plan.parent, plan.former);
   if (ignore.size)
@@ -6203,7 +6225,7 @@ function createDelegates(env) {
           const which = `Task ${index + 1}`;
           const { wait, ...found } = await resolveChecked(job, text, src, held, projects, which, scope.leadTeammate, unresolved, scope.run);
           if (wait) {
-            reserved.push({});
+            reserved.push({ wait: true });
             continue;
           }
           if (found.blocked)
@@ -6319,7 +6341,6 @@ function createDelegates(env) {
       return;
     }
     const wanted = title.trim().toLowerCase();
-    const same = (t) => !t.ticket && itemTitle(t).trim().toLowerCase() === wanted;
     const closedOf = (ref) => {
       r.contextRefs = [ref];
       env.notices.tell(`marker-closed:${ref}`, markerClosedLine(name, title, ref), lead);
@@ -6336,23 +6357,21 @@ function createDelegates(env) {
       return ref;
     };
     const sameRun = (ref) => !!env.workflow && r.run !== undefined && taken(r).get(ref) === r.run;
-    const open = src.tasks.find((t) => OPEN.has(t.status) && same(t));
-    if (open?.status === "blocked") {
-      r.blockedOn = { ref: open.ref, workspace: src.workspace };
+    const pick = pickMarkerItem(title, src.tasks, taken(r));
+    if (pick.kind === "blocked") {
+      r.blockedOn = { ref: pick.task.ref, workspace: src.workspace };
       return;
     }
-    if (open && (open.delegated || open.holder))
-      return !open.holder && sameRun(open.ref) ? sharedOf(open.ref) : takenOf(open.ref);
-    if (!open) {
-      const closed = src.tasks.find((t) => !OPEN.has(t.status) && same(t));
-      if (closed?.waiting) {
-        env.notices.tell(`marker-waiting:${closed.ref}`, markerWaitingLine(name, title, closed.ref, closed.prUrl), lead);
-        r.contextRefs = [closed.ref];
-        return;
-      }
-      if (closed)
-        return closedOf(closed.ref);
+    if (pick.kind === "held")
+      return !pick.task.holder && sameRun(pick.task.ref) ? sharedOf(pick.task.ref) : takenOf(pick.task.ref);
+    if (pick.kind === "waiting") {
+      env.notices.tell(`marker-waiting:${pick.task.ref}`, markerWaitingLine(name, title, pick.task.ref, pick.task.prUrl), lead);
+      r.contextRefs = [pick.task.ref];
+      return;
     }
+    if (pick.kind === "closed")
+      return closedOf(pick.task.ref);
+    const open = pick.task;
     if (!open && env.workflow?.capped(r))
       return;
     const phase = r.itemPhase;
@@ -7350,6 +7369,16 @@ ${newer}` : cut(r.held);
     apply,
     start: (host, within = NO_JOB) => apply({ type: "started", leadTeammate: env.teammate(), leadInbox: env.inbox.address(), teammate: teammateFor(host.id, host.leadSessionId, host.name), archiveId: archiveId(env.namespace, host.sessionId), ...host }, within),
     check,
+    reservedFor: (call) => reservations.get(call)?.slice(),
+    markerBinds(text) {
+      const title = taskMarker(text);
+      if (title === undefined || untrackedMarker(text))
+        return false;
+      const plan = env.plan.current();
+      if (plan.local || !plan.parent)
+        return false;
+      return pickMarkerItem(title, unparked(plan.tasks), taken(undefined)).kind === "bind";
+    },
     release: (call) => {
       reservations.delete(call);
       checks.delete(call);
@@ -11236,7 +11265,7 @@ ${task.content}` : task.ref || task.content;
     if (!ui?.setWidget)
       return;
     if (state.plan.error) {
-      ui.setWidget(WIDGET, options.widget ? options.widget(view()) : [render(state.plan, wording, delegation)]);
+      ui.setWidget(WIDGET, options.widget ? options.widget(view()) : [render(state.plan, wording, delegation, isDelegated)]);
       return;
     }
     if (!state.plan.parent && !state.named.length || state.plan.tasks.length === 0) {
@@ -11246,7 +11275,8 @@ ${task.content}` : task.ref || task.content;
     const done = state.plan.tasks.filter((t) => t.status === "completed" || t.waiting).length;
     const active = state.plan.tasks.find((t) => t.status === "in_progress");
     const blocked = state.plan.tasks.filter((t) => t.status === "blocked").length;
-    const line = `Kata ${state.plan.parent ?? "tickets"} · ${done}/${state.plan.tasks.length} done${blocked ? ` · ${blocked} blocked` : ""}${active ? ` · ▶ ${active.content}` : ""}`;
+    const delegated = state.plan.tasks.filter(isDelegated).length;
+    const line = `Kata ${state.plan.parent ?? "tickets"} · ${done}/${state.plan.tasks.length} done${delegated ? `, ${delegated} delegated` : ""}${blocked ? ` · ${blocked} blocked` : ""}${active ? ` · ▶ ${active.content}` : ""}`;
     ui.setWidget(WIDGET, options.widget ? options.widget(view()) : [line]);
   }
   let probing;
@@ -12244,6 +12274,7 @@ ${task.content}` : task.ref || task.content;
   }
   const delegatedTask = (t) => t.delegated || delegates.holds(t.ticket ?? t.ref);
   const leads = (t) => !delegatedTask(t) && !t.holder;
+  const isDelegated = (t) => OPEN.has(t.status) && !t.waiting && delegatedTask(t);
   const liveHolderOf = (t) => OPEN.has(t.status) ? delegates.liveHolder(t.ticket ?? t.ref) : undefined;
   const delegation = (t) => {
     if (!OPEN.has(t.status))
@@ -12745,7 +12776,7 @@ ${task.content}` : task.ref || task.content;
     if (op === "view") {
       await load(job, cwd);
       await drain(job);
-      return render(state.plan, wording, delegation);
+      return render(state.plan, wording, delegation, isDelegated);
     }
     if (op === "init") {
       if (params.takeover === true)
@@ -12831,7 +12862,7 @@ ${task.content}` : task.ref || task.content;
         }
       await load(job, cwd);
       await advance(job, cwd);
-      return render(state.plan, wording, delegation);
+      return render(state.plan, wording, delegation, isDelegated);
     }
     if (op === "block" || op === "drop" || op === "rm")
       mem.stopOps++;
@@ -12978,7 +13009,7 @@ ${task.content}` : task.ref || task.content;
     if (op === "done")
       await advance(job, cwd);
     await sweep(job, () => options.closeParent !== "shutdown" && mem.closes !== closedBefore);
-    return render(state.plan, wording, delegation);
+    return render(state.plan, wording, delegation, isDelegated);
   }
   function view() {
     return {
@@ -12986,7 +13017,7 @@ ${task.content}` : task.ref || task.content;
       workspace: state.plan.workspace,
       label: state.plan.label,
       ...state.plan.local ? { local: true } : {},
-      ...state.plan.error ? { error: render(state.plan, wording, delegation) } : {},
+      ...state.plan.error ? { error: render(state.plan, wording, delegation, isDelegated) } : {},
       phases: phasesOf(state.plan.error ? [] : state.plan.tasks, state.native.order).map((p) => ({
         name: p.name,
         tasks: p.tasks.map((t) => {
@@ -13096,7 +13127,7 @@ ${planText}` : planText;
           state.plan.error = messageOf(err);
         if (state.plan.parent || state.named.length)
           await load(job, state.plan.workspace).catch(debug);
-        const planText = render(state.plan, wording, delegation);
+        const planText = render(state.plan, wording, delegation, isDelegated);
         const option = quiet || params.op !== "drop" && params.op !== "rm" ? "" : call.wontfixClosed > 0 ? WONTFIX_OPTION : call.wontfixDeferred > 0 ? WONTFIX_DEFERRED_OPTION : "";
         const said = err instanceof ConfirmationRequired ? user ? confirmationRequiredUserLine(err.ref) : (err.note ? confirmationRequiredLine(err.ref).replace(/\.+$/, "") : confirmationRequiredLine(err.ref)) + err.note : messageOf(err);
         const notice = [deletionNotice(), said, isHubOutage(err) ? HUB_UNREACHABLE : "", option].filter(Boolean).join(`
@@ -13130,12 +13161,12 @@ ${planText}` : planText;
       }).catch(debug);
     });
   }
-  const todoSection = () => todoSectionText(state.plan, wording, delegation);
+  const todoSection = () => todoSectionText(state.plan, wording, delegation, isDelegated);
   function nativePlanSection(ctx) {
     const known = !main(ctx) || currentId === sessionIdOf(ctx) && (state.plan.local || state.planRead);
     if (!known)
       return;
-    return nativePlanText(state.plan, wording, delegation, state.native.order);
+    return nativePlanText(state.plan, wording, delegation, isDelegated, state.native.order);
   }
   async function execute(params, ctx, within, quiet = false, force = false) {
     const shape = todoInputProblem(params);
