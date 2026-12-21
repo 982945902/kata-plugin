@@ -1735,9 +1735,16 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 	const lead = (): Lead => ({ parent: plan.parent, workspace: plan.workspace, label: plan.label });
 	// The lead stays attached to the main context: a sub identity can reach a main-session handler (omp's advisor).
 	const see = (ctx: HostContext) => { if (main(ctx) || !currentCtx || !main(currentCtx)) currentCtx = ctx; };
+	let branchBinding: Promise<unknown> | undefined;
 	const rebind = async (ctx: HostContext): Promise<Lead> => {
 		see(ctx);
-		if (main(ctx)) await bounded(serial(job => bind(job, ctx)));
+		if (main(ctx)) {
+			const switching = serial(job => bind(job, ctx));
+			branchBinding = switching;
+			const settled = () => { if (branchBinding === switching) branchBinding = undefined; };
+			void switching.then(settled, settled);
+			await bounded(switching);
+		}
 		return lead();
 	};
 	const warmFor = (ctx: HostContext) => warm(ctx, delegates.assignment(ctx)?.workspace || ctx.cwd, !(main(ctx) && liveInbox !== undefined));
@@ -1912,7 +1919,7 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 			},
 			shutdown,
 			// What the next prompt carries. `context: false` leaves the contract and inbox to another extension.
-			async beforePrompt(ctx: HostContext, prompt: { after?: Promise<unknown>; context?: boolean } = {}): Promise<{ sections: PromptSections; lead: Lead }> {
+			async beforePrompt(ctx: HostContext, prompt: { after?: Promise<unknown>; context?: boolean } = {}): Promise<{ sections: PromptSections; lead: Lead; todoReady: boolean }> {
 				see(ctx);
 				const context = prompt.context !== false;
 				// A delegate cannot learn its assignment later, so its prompt waits for it (`after`) up to DELEGATE_BIND_MS. The
@@ -1933,7 +1940,7 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 				if (record && assigned) sections.assignment = delegateContext(options.executable, nameOf(record), assigned.ref, assigned.teammate, assigned.binding);
 				else if (isUntracked(record)) sections.assignment = untrackedDelegateContext(nameOf(record));
 				if (plan.parent || plan.tasks.some(t => t.ticket)) sections.todo = `The ${wording.tool} tool is backed by Kata. Current plan:\n${render(plan, wording)}`;
-				return { sections, lead: lead() };
+				return { sections, lead: lead(), todoReady: bound && currentId === sid(ctx) && branchBinding === undefined };
 			},
 		},
 		tools: {

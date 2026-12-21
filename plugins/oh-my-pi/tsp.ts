@@ -44,10 +44,11 @@ const tasksOf = (view: PlanView) => view.phases.flatMap(phase => phase.tasks);
 const where = (view: PlanView) => view.local ? "session-local" : view.parent ?? "tickets";
 
 // While the call runs: `Todo <op> <task|phase> <n items>`, as omp's own todo call reads.
-export function describeTodoCall(args: { op?: unknown; task?: unknown; phase?: unknown; items?: unknown; list?: unknown } | undefined) {
+export function describeTodoCall(args: { op?: unknown; task?: unknown; phase?: unknown; items?: unknown; list?: unknown; phases?: unknown } | undefined) {
 	const parts = [typeof args?.op === "string" ? args.op : "update"];
 	for (const name of [args?.task, args?.phase]) if (typeof name === "string" && name) parts.push(name);
-	const items = Array.isArray(args?.list) ? args.list.reduce((n: number, phase: any) => n + (Array.isArray(phase?.items) ? phase.items.length : 0), 0) : Array.isArray(args?.items) ? args.items.length : 0;
+	const list = [args?.list, args?.phases, args?.items].find(value => Array.isArray(value) && value.length);
+	const items = Array.isArray(list) ? list.reduce((n: number, phase: any) => n + (typeof phase === "string" ? 1 : Array.isArray(phase?.items) ? phase.items.length : 0), 0) : 0;
 	if (items) parts.push(`${items} item${items === 1 ? "" : "s"}`);
 	return { tool: { title: "Todo", target: parts.join(" "), targetKind: "text" } };
 }

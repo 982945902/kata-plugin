@@ -34,6 +34,7 @@ import { describeTodoCall, describeTodoResult, todoWidget } from "./tsp";
 type DelegateEvents = Pick<Delegates, "apply" | "start">;
 
 const NAMESPACE = "omp";
+const TODO_SNAPSHOT = "kata:todo-snapshot";
 const EXECUTABLE = process.env.KATA_OMP_EXECUTABLE || "kata";
 const EXECUTABLE_VARS = ["KATA_OMP_EXECUTABLE"];
 export const kataCommands = (command: string) => parseKataCommands(nodePlatform.path, command, EXECUTABLE, EXECUTABLE_VARS);
@@ -213,6 +214,7 @@ export default function ompKata(pi: any) {
 	}
 	const enter = async (ctx: any) => { see(ctx); await syncJobs(ctx); };
 
+	const phases = z.array(z.object({ phase: z.string(), items: z.array(z.string()).min(1) }));
 	pi.registerTool({
 		name: "todo",
 		label: "Todo (kata カタ)",
@@ -220,7 +222,8 @@ export default function ompKata(pi: any) {
 		approval: "read",
 		parameters: z.object({
 			op: z.enum(TODO_OPS),
-			list: z.array(z.object({ phase: z.string(), items: z.array(z.string()).min(1) })).optional().describe(TODO_PARAMS.list),
+			list: z.union([phases, z.array(z.string())]).optional().describe("init: [{phase, items}] or flat task strings; use one of list, phases, items"),
+			phases: phases.optional().describe("init: alias of list for [{phase, items}]"),
 			task: z.string().optional().describe(TODO_PARAMS.task),
 			phase: z.string().optional(),
 			items: z.array(z.string()).optional().describe(TODO_PARAMS.items),
@@ -232,6 +235,18 @@ export default function ompKata(pi: any) {
 			evidence: z.array(z.string()).optional().describe(TODO_PARAMS.evidence),
 		}),
 		async execute(_id: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) {
+			if (params.op === "init") {
+				if ([params.list, params.phases, params.items].filter(v => v?.length).length > 1) {
+					throw new Error("todo init: supply only one of list, phases or items");
+				}
+				if (params.phases?.length) {
+					const { phases, ...rest } = params;
+					params = { ...rest, list: phases };
+				} else if (typeof params.list?.[0] === "string") {
+					const { list, ...rest } = params;
+					params = { ...rest, items: list };
+				}
+			}
 			await enter(ctx);
 			if (!main(ctx)) await nextUseOf(ctx);
 			const record = !main(ctx) ? store.of(ctx) : undefined;
@@ -407,17 +422,40 @@ export default function ompKata(pi: any) {
 		// omp discards the result of a revive and nothing needs the work.
 		if (event.reason === "revive") return;
 		await enter(ctx);
-		const { sections } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
-		const ours = new RegExp(`^<(${Object.values(PROMPT_TAGS).join("|")})>`);
-		const base = (Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""]).filter((s: string) => !ours.test(s));
+		const { sections, todoReady } = await core.session.beforePrompt(ctx, { after: !main(ctx) ? nextUseOf(ctx) : undefined });
+		const block = `<(${Object.values(PROMPT_TAGS).join("|")})>\\r?\\n[\\s\\S]*?\\r?\\n</\\1>[\\t ]*`;
+		const leading = new RegExp(`^(?:${block}(?:\\r?\\n){1,2})+`);
+		const ours = new RegExp(`(?:^|(?:\\r?\\n){1,2})${block}(?=\\r?\\n|$)`, "g");
+		const stringPrompt = typeof event.systemPrompt === "string";
+		const incoming = Array.isArray(event.systemPrompt) ? event.systemPrompt : [event.systemPrompt || ""];
+		const cleaned = incoming.map((s: string) => s.replace(leading, "").replace(ours, ""));
+		const base = cleaned.filter(Boolean);
 		const out: string[] = [];
 		// Something else (an earlier injection, another installer) may already carry the contract.
 		if (sections.contract && !base.some((s: string) => s.includes(sections.contract!.slice(0, 80)))) out.push(tagged("contract", sections.contract));
 		if (sections.assignment) out.push(tagged("assignment", sections.assignment));
 		if (sections.inbox) out.push(tagged("inbox", sections.inbox));
-		if (main(ctx) && sections.todo) out.push(tagged("todo", sections.todo));
-		if (!out.length) return;
-		return { systemPrompt: [...base, out.join("\n\n")] };
+		const systemPrompt = out.length ? [...base, out.join("\n\n")] : cleaned.some((s: string, i: number) => s !== incoming[i]) ? base : undefined;
+		// A task progressing between prompts must not change the instructions of a cached conversation.
+		// OMP persists this developer message alongside the user turn, so continuations replay it in place.
+		let message;
+		if (main(ctx) && todoReady) {
+			const manager = ctx.sessionManager;
+			let previous: string | undefined;
+			for (let entry = manager.getLeafEntry?.(); entry; entry = entry.parentId && manager.getEntry(entry.parentId)) {
+				if (entry.type === "reset_boundary" || entry.type === "compaction") break;
+				if (entry.type === "custom_message" && entry.customType === TODO_SNAPSHOT) {
+					previous = entry.content;
+					break;
+				}
+			}
+			const state = sections.todo ?? (previous !== undefined ? "No active Kata plan at the start of this turn." : undefined);
+			if (state) {
+				const content = tagged("todo", `${state}\nThis snapshot records the start of a turn. Later Kata snapshots and todo results supersede it.`);
+				if (content !== previous) message = { customType: TODO_SNAPSHOT, content, display: false, attribution: "agent" };
+			}
+		}
+		if (systemPrompt || message) return { systemPrompt: stringPrompt ? systemPrompt?.join("\n\n") : systemPrompt, message };
 	});
 
 	async function begin(ctx: any) {

@@ -199,3 +199,80 @@ test("a folder without .kata.toml gets no contract section at all", async () => 
   const result = await app.event("before_agent_start", { systemPrompt: ["base"] });
   expect((result?.systemPrompt ?? ["base"]).join("\n")).not.toContain("kata_contract");
 });
+
+test("changing the Kata plan appends a developer snapshot without rewriting turn policy", async () => {
+  const binding = Promise.withResolvers<void>();
+  const branchEntered = Promise.withResolvers<void>();
+  const branchBinding = Promise.withResolvers<void>();
+  let delayedSession: string | undefined;
+  let holdBranch = false;
+  const app = host({ cwd: repo("cacheprefixrepo"), before: async (args: string[]) => {
+    if (delayedSession && args.includes(`omp.session_id=${delayedSession}`)) await binding.promise;
+    if (holdBranch && ["show", "list"].includes(args[0])) {
+      branchEntered.resolve();
+      await branchBinding.promise;
+    }
+  } });
+  await app.event("session_start");
+  await app.call({ op: "init", items: ["Establish cache baseline", "Verify continuation"] });
+  const prompt = (systemPrompt: string | string[] = ["base"]) => app.event("before_agent_start", { systemPrompt });
+  const first = await prompt();
+  expect(first.systemPrompt?.join("\n") ?? "base").not.toContain("<kata_todo>");
+  expect(first.message.content).toContain("Verify continuation");
+  expect(first.message.attribution).toBe("agent");
+  const old = "<kata_todo>\nOld inline plan\n</kata_todo>";
+  for (const separator of ["\n", "\n\n", "\r\n"]) {
+    const block = old.replaceAll("\n", separator === "\r\n" ? "\r\n" : "\n");
+    expect((await prompt(`base${separator}${block}`)).systemPrompt).toBe("base");
+    expect((await prompt(`${block}${separator}base`)).systemPrompt).toBe("base");
+    expect((await prompt(`base${separator}${block}${separator}footer`)).systemPrompt).toBe(`base${separator}footer`);
+  }
+  expect((await prompt(["base", old])).systemPrompt).toEqual(["base"]);
+  expect((await prompt(`Document starts with ${old} inside prose`)).systemPrompt).toBeUndefined();
+
+  let previous = { id: "snapshot", type: "custom_message", ...first.message };
+  let leaf: typeof previous | { type: "compaction" | "reset_boundary"; parentId: string } = previous;
+  app.ctx.sessionManager.getLeafEntry = () => leaf;
+  app.ctx.sessionManager.getEntry = (id: string) => id === previous.id ? previous : undefined;
+  expect((await prompt())?.message).toBeUndefined();
+
+  await app.call({ op: "done", task: "Establish cache baseline", message, evidence });
+  const next = await prompt();
+  expect(next.systemPrompt).toEqual(first.systemPrompt);
+  expect(next.message.content).not.toBe(previous.content);
+  expect(next.message.content).toContain("1/2 done");
+  previous = { ...previous, ...next.message };
+  leaf = previous;
+  expect((await prompt())?.message).toBeUndefined();
+
+  leaf = { type: "compaction", parentId: previous.id };
+  expect((await prompt()).message.content).toBe(next.message.content);
+  leaf = { type: "reset_boundary", parentId: previous.id };
+  expect((await prompt()).message.content).toBe(next.message.content);
+
+  holdBranch = true;
+  const switching = app.event("session_branch");
+  await branchEntered.promise;
+  leaf = previous;
+  try {
+    expect((await prompt())?.message).toBeUndefined();
+  } finally {
+    holdBranch = false;
+    branchBinding.resolve();
+  }
+  await switching;
+
+  delayedSession = `${app.sid}-new`;
+  app.ctx.sessionManager.getSessionId = () => delayedSession;
+  leaf = previous;
+  try {
+    expect((await prompt())?.message).toBeUndefined();
+  } finally {
+    binding.resolve();
+  }
+  await app.call({ op: "view" });
+  for (const type of ["compaction", "reset_boundary"] as const) {
+    leaf = { type, parentId: previous.id };
+    expect((await prompt())?.message).toBeUndefined();
+  }
+});
