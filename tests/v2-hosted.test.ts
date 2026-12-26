@@ -6,6 +6,55 @@ import { v2Fixture } from "./v2-fixture";
 // The omp adapter against a real Kata: hosted bindings and refreshes, the contract hook and the inbox section.
 const { scratch, cwd, outside, run, kata, show, issue, host, evidence, message } = v2Fixture();
 
+test("large OMP plans preserve open work and compact historical rows across turns and restart", async () => {
+  const ref = `v2test#${await issue()}`;
+  const children = Array.from({ length: 735 }, (_, index) => ({
+    short_id: `history-${index}`, uid: `history-${index}`, project_id: 1,
+    title: `Fixture task ${index} with a representative engineering description`,
+    status: index < 3 ? "open" : "closed", closed_reason: index === 3 ? "wontfix" : "done",
+    created_at: new Date(1_700_000_000_000 + index * 1000).toISOString(), revision: 1,
+    metadata: { "todo.phase": "Build", "todo.status": index === 0 ? "in_progress" : index === 2 ? "blocked" : "pending", "work.attention_msg": "waiting for approval" },
+  }));
+  const before = async (args: string[]) => {
+    if (args[0] !== "show" || args[1] !== ref) return;
+    const result = await show(ref);
+    return { code: 0, stdout: JSON.stringify({ ...result, children: [...children, ...(result.children ?? [])] }), stderr: "" };
+  };
+  const app = host({ before });
+  const view = await app.call({ op: "view", ref });
+  if (view.isError) throw new Error(view.content[0].text);
+  expect(view.details.kata.phases[0].tasks).toHaveLength(735);
+  const prompt = await app.event("before_agent_start", { systemPrompt: ["base"] });
+  const text: string = prompt.message.content;
+  expect(text).toContain("731/735 done; 1 in progress, 1 pending, 1 blocked, 1 abandoned");
+  expect(text).toContain(children[0].title);
+  expect(text).toContain(children[1].title);
+  expect(text).toContain("waiting for approval");
+  expect(text).not.toContain(children[734].title);
+  app.ctx.sessionManager.getLeafEntry = () => ({ type: "custom_message", customType: prompt.message.customType, content: text });
+  expect((await app.event("before_agent_start", { systemPrompt: ["base"] }))?.message).toBeUndefined();
+
+  children[734].title = "Recently corrected terminal task";
+  const changed = await app.call({ op: "append", phase: "Build", items: ["New pending task"] });
+  expect(changed.isError).toBeUndefined();
+  expect(changed.content[0].text).toContain("Recently corrected terminal task");
+  expect(changed.content[0].text).toContain("New pending task");
+  expect(changed.details.kata.total).toBe(736);
+  expect(changed.details.kata.phases[0].tasks).toHaveLength(5);
+  const updated = await app.event("before_agent_start", { systemPrompt: ["base"] });
+  expect(updated.message.content).toContain("Recently corrected terminal task");
+  const restarted = host({ sid: app.sid, entries: app.entries, before });
+  restarted.ctx.sessionManager.getLeafEntry = () => ({ type: "custom_message", customType: updated.message.customType, content: updated.message.content });
+  children[2].metadata["work.attention_msg"] = "waiting for restarted approval";
+  await restarted.event("session_start");
+  const refreshed = await restarted.event("before_agent_start", { systemPrompt: ["base"] });
+  expect(refreshed.message.content).toContain("waiting for restarted approval");
+  expect(refreshed.message.content).not.toContain("Recently corrected terminal task");
+  const bytes = (value: string) => Buffer.byteLength(value);
+  expect(bytes(text)).toBeLessThan(bytes(view.content[0].text) / 20);
+  console.log(`735-task Kata payload bytes: full=${bytes(view.content[0].text)}, prompt=${bytes(text)}, tool=${bytes(changed.content[0].text)}; JSON full=${bytes(JSON.stringify(view))}, tool=${bytes(JSON.stringify(changed))}`);
+});
+
 // Hosted reads routinely take longer than the old one-second process deadline.
 test("hosted show lasting over one second completes todo init", async () => {
   const ref = `v2test#${await issue()}`;

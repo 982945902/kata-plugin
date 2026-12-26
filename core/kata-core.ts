@@ -243,6 +243,13 @@ function phasesOf(tasks: Task[]): { name: string; tasks: Task[] }[] {
 	return phases;
 }
 
+const COMPACT_PLAN_SIZE = 40;
+const RECENT_CHANGE_LIMIT = 8;
+
+function taskLine(t: Task): string {
+	return `${MARK[t.status]} ${listedName(t)}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — started by session ${t.holder}` : ""}`;
+}
+
 function render(plan: Plan, wording: ToolWording = TODO_WORDING): string {
 	if (plan.error) return `Kata state unavailable${plan.parent ? ` for ${plan.parent}` : ""}: ${plan.error}. ${wording.refresh}`;
 	if (!plan.parent && !plan.local && plan.tasks.length === 0) return `No todo plan. ${wording.plan}`;
@@ -251,7 +258,7 @@ function render(plan: Plan, wording: ToolWording = TODO_WORDING): string {
 	const lines = [`${plan.local ? "Session-local plan (Kata is unreachable; it replays into Kata when Kata returns)" : plan.parent ? `Kata parent ${plan.parent}` : "Kata tickets (no parent issue)"}: ${done}/${plan.tasks.length} done`];
 	for (const phase of phasesOf(plan.tasks)) {
 		lines.push(`${phase.name}:`);
-		for (const t of phase.tasks) lines.push(`  ${MARK[t.status]} ${listedName(t)}${t.blocker ? ` — blocked: ${t.blocker}` : ""}${t.holder ? ` — started by session ${t.holder}` : ""}`);
+		for (const t of phase.tasks) lines.push(`  ${taskLine(t)}`);
 	}
 	return lines.join("\n");
 }
@@ -299,6 +306,61 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 	const sid = (ctx: HostContext | undefined): string | undefined => ctx?.sessionManager?.getSessionId?.();
 	const uiOf = (ctx: HostContext | undefined) => main(ctx) && host.allowUI?.(ctx) !== false ? ctx?.ui : undefined;
 	let plan: Plan = { tasks: [], workspace: path.resolve(platform.cwd()) };
+	let observedKey: string | undefined;
+	let observation = 0;
+	const observedTasks = new Map<string, { task: Task; seen: number }>();
+	const recentChanges = new Map<string, { task: Task; removed?: true }>();
+	function observePlan() {
+		if (namespace !== "omp" || plan.error) return;
+		const key = JSON.stringify([currentId, plan.workspace, plan.parent, plan.local]);
+		const samePlan = observedKey === key;
+		if (!samePlan) {
+			observedTasks.clear();
+			recentChanges.clear();
+			observedKey = key;
+		}
+		const seen = ++observation;
+		const record = (task: Task, removed?: true) => {
+			recentChanges.delete(task.ref);
+			recentChanges.set(task.ref, { task, removed });
+			if (recentChanges.size > RECENT_CHANGE_LIMIT) recentChanges.delete(recentChanges.keys().next().value!);
+		};
+		for (const task of plan.tasks) {
+			const entry = observedTasks.get(task.ref);
+			const last = entry?.task;
+			if (last && last.status === task.status && last.blocker === task.blocker && last.holder === task.holder && last.content === task.content && last.phase === task.phase) {
+				entry.seen = seen;
+				continue;
+			}
+			const snapshot = { ...task };
+			observedTasks.set(task.ref, { task: snapshot, seen });
+			if (samePlan) record(snapshot);
+		}
+		for (const [ref, entry] of observedTasks) if (entry.seen !== seen) {
+			observedTasks.delete(ref);
+			record(entry.task, true);
+		}
+	}
+
+	function modelView(full = false): { text: string; tasks?: Task[] } {
+		if (full || namespace !== "omp" || plan.error || plan.tasks.length <= COMPACT_PLAN_SIZE) return { text: render(plan, wording) };
+		const tasks: Task[] = [];
+		const counts: Record<Status, number> = { pending: 0, in_progress: 0, blocked: 0, completed: 0, abandoned: 0 };
+		for (const task of plan.tasks) {
+			counts[task.status]++;
+			if (OPEN.has(task.status) || recentChanges.has(task.ref)) tasks.push(task);
+		}
+		const title = plan.local ? "Session-local plan (Kata is unreachable; it replays into Kata when Kata returns)" : plan.parent ? `Kata parent ${plan.parent}` : "Kata tickets (no parent issue)";
+		const lines = [`${title}: ${counts.completed}/${plan.tasks.length} done; ${counts.in_progress} in progress, ${counts.pending} pending, ${counts.blocked} blocked, ${counts.abandoned} abandoned.`];
+		for (const phase of phasesOf(tasks)) {
+			lines.push(`${phase.name}:`);
+			for (const task of phase.tasks) lines.push(`  ${taskLine(task)}${recentChanges.has(task.ref) ? " — recently changed" : ""}`);
+		}
+		for (const { task, removed } of recentChanges.values()) if (removed) lines.push(`  Removed: ${listedName(task)} (${task.phase})`);
+		const omitted = plan.tasks.length - tasks.length;
+		if (omitted) lines.push(`${omitted} older completed or abandoned tasks omitted. ${wording.refresh}`);
+		return { text: lines.join("\n"), tasks };
+	}
 	let queue: Promise<unknown> = Promise.resolve();
 	// unknown: not probed; workspace: the cwd has its own project; unbound: Kata is
 	// up but the cwd is unregistered; bound: a parent is set; down: Kata unusable.
@@ -721,6 +783,9 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 		currentId = id;
 		if (isNew && main(ctx)) { host.switched?.(ctx); newSession(); }
 		lastSnapshot = undefined;
+		observedKey = undefined;
+		observedTasks.clear();
+		recentChanges.clear();
 		currentCtx = ctx;
 		plan = { tasks: [], workspace: path.resolve(ctx.cwd) }; named = []; aliases.clear(); deletedParent = undefined;
 		scope = "unknown"; refusal = undefined; outage = "";
@@ -1316,8 +1381,9 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 	// Tasks a pi source left for the fork that replaces it, by source session id: the fork runs in a new plugin instance.
 	const forkSources = ((globalThis as Record<symbol, unknown>)[Symbol.for(`kata.${namespace}.forkSources`)] ??= new Map<string, Leaving>()) as Map<string, Leaving>;
 
-	async function apply(job: Job, params: any, ctx: HostContext): Promise<string> {
+	async function apply(job: Job, params: any, ctx: HostContext): Promise<void> {
 		if (!bound || currentId !== sid(ctx)) await bind(job, ctx, params.op === "view", params.ref ?? (!bound ? requestedRef : undefined));
+		observePlan();
 		currentCtx = ctx;
 		currentId ||= sid(ctx);
 		if (plan.local) {
@@ -1330,7 +1396,7 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 		if (op === "view") {
 			await load(job, cwd);
 			await drain(job);
-			return render(plan, wording);
+			return;
 		}
 		if (op === "init") {
 			if (params.takeover === true) throw new Error(`init does not take tasks over, so nothing changed. Take them over first (${wording.takeOverFirst}), then init.`);
@@ -1378,7 +1444,7 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 			}
 			await load(job, cwd);
 			await advance(job, cwd);
-			return render(plan, wording);
+			return;
 		}
 		let children = await load(job, cwd);
 		if (!plan.parent && !plan.local && !named.length) throw new Error(`No todo plan yet. ${wording.planFirst}`);
@@ -1468,31 +1534,31 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 		}
 		await advance(job, cwd);
 		await drain(job);
-		return render(plan, wording);
 	}
 
-	function view(): PlanView {
+	function view(tasks = plan.tasks): PlanView {
 		return {
 			parent: plan.parent, workspace: plan.workspace, label: plan.label, ...(plan.local ? { local: true as const } : {}),
-			phases: phasesOf(plan.error ? [] : plan.tasks).map(p => ({
+			phases: phasesOf(plan.error ? [] : tasks).map(p => ({
 				name: p.name,
 				tasks: p.tasks.map(t => ({ content: t.content, status: t.status, ref: t.ticket ?? t.ref, ...(t.blocker ? { blocker: t.blocker } : {}) })),
 			})),
 		};
 	}
 
+	type TodoDetails = { op: string; kata: PlanView & { total?: number; notice?: string } };
 	// `notice` is the result text before the plan: an error, a pending close or a deleted parent.
-	function details(op: string, notice: string) {
+	function details(op: string, notice: string, tasks?: Task[]): TodoDetails {
 		// Not a top-level `phases`: omp's native todo tracker reads that key from
 		// any result named `todo` and would add its own reminders, nudges and HUD.
-		return { op, kata: { ...view(), ...(notice ? { notice } : {}) } };
+		return { op, kata: { ...view(tasks), ...(tasks ? { total: plan.tasks.length } : {}), ...(notice ? { notice } : {}) } };
 	}
 	const noticeOf = (text: string, planText: string) => text.slice(0, text.length - planText.length).trim();
 
 	// One todo call, from the tool or from /todo: one job that binds the session, applies the op and, when it failed, reloads
 	// the plan so the result shows it as Kata has it. `text` is the notice and the plan. `failed`: "pending" when the only
 	// failure is a close Kata deferred, "identity" when the call came from another agent than the one the plan is bound for.
-	type TodoOutcome = { text: string; notice: string; failed?: "error" | "pending" | "identity" };
+	type TodoOutcome = { text: string; notice: string; details?: TodoDetails; failed?: "error" | "pending" | "identity" };
 	function todoCall(params: any, ctx: HostContext, within: Job): Promise<TodoOutcome> {
 		return serial(async (job): Promise<TodoOutcome> => {
 			if (boundAgent && boundAgent !== agentKey(ctx)) {
@@ -1501,18 +1567,23 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 			}
 			try {
 				if (!main(ctx) && !delegates.assignment(ctx)) throw new Error(delegates.unassigned(ctx));
-				const planText = await apply(job, params, ctx);
+				await apply(job, params, ctx);
+				observePlan();
+				const { text: planText, tasks } = modelView(params.op === "view");
 				const text = withDeletionNotice(planText, params.op === "init");
-				return { text, notice: noticeOf(text, planText) };
+				const notice = noticeOf(text, planText);
+				return { text, notice, details: details(params.op, notice, tasks) };
 			} catch (err) {
 				// A failed initial binding has no authoritative plan to render yet; a deleted parent's notice is one.
 				if (!bound || !plan.parent && !plan.local && !named.length && !deletedParent) plan.error = (err as Error).message;
 				// Kata may have applied part of a batch. A failed reload marks the
 				// cached tasks unavailable instead of presenting them as current.
 				if (plan.parent || named.length) await load(job, plan.workspace).catch(debug);
-				const planText = render(plan, wording);
+				observePlan();
+				const { text: planText, tasks } = modelView(params.op === "view");
 				const text = withDeletionNotice(`${(err as Error).message}\n\n${planText}`);
-				return { text, notice: noticeOf(text, planText), failed: err instanceof ClosePending ? "pending" : "error" };
+				const notice = noticeOf(text, planText);
+				return { text, notice, details: details(params.op, notice, tasks), failed: err instanceof ClosePending ? "pending" : "error" };
 			} finally {
 				persist(job);
 				refresh(ctx);
@@ -1525,11 +1596,11 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 			const text = `todo needs op: one of ${TODO_OPS.join(", ")}.`;
 			return { content: [{ type: "text" as const, text }], details: { op: String(params.op), kata: { notice: text } }, isError: true as const };
 		}
-		const { text, notice, failed } = await todoCall(params, ctx, within);
+		const { text, notice, details: resultDetails, failed } = await todoCall(params, ctx, within);
 		return {
 			content: [{ type: "text" as const, text }],
 			// A call from another identity never reached the plan: its result carries the notice alone.
-			details: failed === "identity" ? { op: params.op as string, kata: { notice } } : details(params.op, notice),
+			details: resultDetails ?? { op: params.op as string, kata: { notice } },
 			...(failed ? { isError: failed === "pending" ? undefined : true as const } : {}),
 		};
 	}
@@ -1619,10 +1690,13 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 		if (textOf(last?.content).trim().endsWith("?")) return;
 		reminders++;
 		progressed = false;
+		observePlan();
 		return [
 				"<system-reminder>",
 				`Open Kata todo tasks${plan.parent ? ` under ${plan.parent}` : ""} (reminder ${reminders}/${MAX_REMINDERS}):`,
-				...open.map(t => `- ${listedName(t)} — ${t.status}`),
+				...(namespace === "omp" && plan.tasks.length > COMPACT_PLAN_SIZE
+					? [modelView().text]
+					: open.map(t => `- ${listedName(t)} — ${t.status}`)),
 				"Continue the work, or update the plan: done with evidence, block with a reason when waiting on someone, or drop with a reason.",
 				"If the user asked you to stop or pause, do not continue: block the remaining tasks with that reason and stop.",
 				"</system-reminder>",
@@ -1939,8 +2013,12 @@ function buildCore(host: CoreHost, options: CoreOptions, newSession: () => void)
 				const assigned = record ? delegates.assignment(ctx) : undefined;
 				if (record && assigned) sections.assignment = delegateContext(options.executable, nameOf(record), assigned.ref, assigned.teammate, assigned.binding);
 				else if (isUntracked(record)) sections.assignment = untrackedDelegateContext(nameOf(record));
-				if (plan.parent || plan.tasks.some(t => t.ticket)) sections.todo = `The ${wording.tool} tool is backed by Kata. Current plan:\n${render(plan, wording)}`;
-				return { sections, lead: lead(), todoReady: bound && currentId === sid(ctx) && branchBinding === undefined };
+				const todoReady = bound && currentId === sid(ctx) && branchBinding === undefined;
+				if (namespace !== "omp" || todoReady) {
+					observePlan();
+					if (plan.parent || plan.tasks.some(t => t.ticket)) sections.todo = `The ${wording.tool} tool is backed by Kata. Current plan:\n${modelView().text}`;
+				}
+				return { sections, lead: lead(), todoReady };
 			},
 		},
 		tools: {
